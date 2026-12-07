@@ -7,6 +7,7 @@ import { runClashDetection, exportClashesToCsv } from './tools/clashDetector.js'
 import { ViewpointManager } from './tools/viewpointManager.js';
 import { ViewCube } from './viewer/viewCube.js';
 import { getCachedModel, setCachedModel, MAX_CACHE_FILE_BYTES } from './utils/modelCache.js';
+import { getSp3dIconHtml } from './utils/sp3dIcons.js';
 
 const state = {
   vueData: null,
@@ -649,34 +650,6 @@ function renderLeftPanel() {
       return;
     }
 
-    const getPlantIcon = (type) => {
-      switch (type) {
-        case 'P3DPlantRoot': return '<span class="tree-icon ic-plant" title="Plant">🏭</span>';
-        case 'P3DAreaSystem': return '<span class="tree-icon ic-area" title="Area">🗂️</span>';
-        case 'P3DUnitSystem': return '<span class="tree-icon ic-unit" title="Unit">📦</span>';
-        case 'P3DElectricalSystem':
-        case 'P3DConduitSystem':
-        case 'P3DCablewaySystem': return '<span class="tree-icon ic-elec" title="Electrical">⚡</span>';
-        case 'P3DMachinerySystem':
-        case 'P3DEquipment':
-        case 'P3DEquipmentComponent': return '<span class="tree-icon ic-equip" title="Equipment">⚙️</span>';
-        case 'P3DPipingSystem':
-        case 'P3DPipelineSystem':
-        case 'P3DPipeRun': return '<span class="tree-icon ic-pipe" title="Piping">🔧</span>';
-        case 'P3DStructuralSystem':
-        case 'P3DMemberSystemLinear':
-        case 'P3DFooting':
-        case 'P3DStructAssemblyConnection': return '<span class="tree-icon ic-struct" title="Structural">🏗️</span>';
-        case 'P3DDuctingSystem': return '<span class="tree-icon ic-hvac" title="HVAC">🌀</span>';
-        case 'P3DHangerDesignSupport':
-        case 'P3DHangerPipeSupport': return '<span class="tree-icon ic-supp" title="Supports">🔩</span>';
-        default:
-          return isSystemNodeType(type)
-            ? '<span class="tree-icon ic-sys" title="System">📁</span>'
-            : '<span class="tree-icon ic-part" title="Part">▪</span>';
-      }
-    };
-
     const getVueObj = (node) =>
       node.isVirtual
         ? null
@@ -751,8 +724,8 @@ function renderLeftPanel() {
         }
 
         const iconWrap = document.createElement('span');
-        iconWrap.innerHTML = getPlantIcon(node.type);
-        sum.appendChild(iconWrap.firstChild);
+        iconWrap.innerHTML = getSp3dIconHtml(node.type, isSys);
+        if (iconWrap.firstElementChild) sum.appendChild(iconWrap.firstElementChild);
 
         const label = document.createElement('span');
         label.className = 'group-label';
@@ -795,7 +768,7 @@ function renderLeftPanel() {
         if (vueObj.id === state.selectedId) item.classList.add('selected');
       }
       const shortType = node.type.replace(/^P3D/, '').replace(/System$/, '');
-      item.innerHTML = `${getPlantIcon(node.type)}<span class="item-name" title="${escapeHtml(node.name)}">${escapeHtml(node.name)}</span><span class="type-tag">${escapeHtml(shortType)}</span>`;
+      item.innerHTML = `${getSp3dIconHtml(node.type, isSys)}<span class="item-name" title="${escapeHtml(node.name)}">${escapeHtml(node.name)}</span><span class="type-tag">${escapeHtml(shortType)}</span>`;
       if (vueObj) {
         item.addEventListener('click', () => {
           viewer.selectObject(vueObj.id);
