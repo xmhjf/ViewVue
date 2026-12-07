@@ -1,22 +1,19 @@
 import * as THREE from 'three';
 
 /**
- * Navisworks / Revit-style Interactive 6-Plane Section Box Manager.
- *
- * Features:
- *  - 6 real-time clipping planes in SmartPlant 3D coordinates (East X, North Y, Elevation Z)
- *  - Blue wireframe bounding box + 6 interactive color-coded 3D face drag handles
- *    directly in the viewport (hover highlights the corresponding face plane; drag to slice)
- *  - Seamless OrbitControls lock during drag + bidirectional sync with UI sliders
+ * Dual-Mode Section Manager:
+ *  1. 'single' (Quick Slice — G3D Review style):
+ *     Single translucent emerald-green horizontal/vertical clipping plane (Z / X / Y)
+ *     paired with a left-edge quick vertical slider for effortless floor-by-floor slicing.
+ *  2. 'box' (Navisworks / Revit 6-Plane Section Box):
+ *     6 real-time clipping planes + wireframe bounding box + 6 color-coded 3D face drag handles.
  */
 
 const FACE_DEFS = [
-  // key, spIndex (0..5), axis ('x'|'y'|'z'), worldAxis (Three.js dir), sign (+1/-1 outward), color, spScale (+1 or -1 for world->SP delta)
   { key: 'xMin', idx: 0, axis: 'x', normal: new THREE.Vector3(-1, 0, 0), worldAxis: new THREE.Vector3(1, 0, 0), spSign: 1, color: 0xef4444 },
   { key: 'xMax', idx: 3, axis: 'x', normal: new THREE.Vector3(1, 0, 0), worldAxis: new THREE.Vector3(1, 0, 0), spSign: 1, color: 0xef4444 },
   { key: 'zMin', idx: 2, axis: 'z', normal: new THREE.Vector3(0, -1, 0), worldAxis: new THREE.Vector3(0, 1, 0), spSign: 1, color: 0x38bdf8 },
   { key: 'zMax', idx: 5, axis: 'z', normal: new THREE.Vector3(0, 1, 0), worldAxis: new THREE.Vector3(0, 1, 0), spSign: 1, color: 0x38bdf8 },
-  // SmartPlant Y maps to -worldZ (worldZ = -spY + pos.z)
   { key: 'yMax', idx: 4, axis: 'y', normal: new THREE.Vector3(0, 0, -1), worldAxis: new THREE.Vector3(0, 0, 1), spSign: -1, color: 0x22c55e },
   { key: 'yMin', idx: 1, axis: 'y', normal: new THREE.Vector3(0, 0, 1), worldAxis: new THREE.Vector3(0, 0, 1), spSign: -1, color: 0x22c55e },
 ];
@@ -26,8 +23,15 @@ export class SectionManager {
     this.viewer = viewer;
     this.onChange = onChange;
     this.enabled = false;
+    this.mode = 'single'; // 'single' | 'box'
     this.showBox = true;
-    this.bounds = [0, 0, 0, 10, 10, 10]; // [minX, minY, minZ, maxX, maxY, maxZ] in SP3D coords
+
+    this.singleAxis = 'z'; // 'z' (EL) | 'x' (E) | 'y' (N)
+    this.singleFlip = false;
+    this.singleRatio = 0.72;
+    this.singlePlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), 1e6);
+
+    this.bounds = [0, 0, 0, 10, 10, 10];
     this.current = [0, 0, 0, 10, 10, 10];
 
     this.planes = [
@@ -39,27 +43,45 @@ export class SectionManager {
       new THREE.Plane(new THREE.Vector3(0, 0, -1), 1e6),
     ];
 
+    this.singleGroup = new THREE.Group();
+    this.singleGroup.visible = false;
+    const spGeom = new THREE.PlaneGeometry(1, 1);
+    const spMat = new THREE.MeshBasicMaterial({
+      color: 0x22c55e,
+      transparent: true,
+      opacity: 0.13,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.singleMesh = new THREE.Mesh(spGeom, spMat);
+    this.singleMesh.renderOrder = 14;
+    const spEdges = new THREE.EdgesGeometry(spGeom);
+    this.singleBorder = new THREE.LineSegments(
+      spEdges,
+      new THREE.LineBasicMaterial({ color: 0x22c55e, transparent: true, opacity: 0.85 })
+    );
+    this.singleBorder.renderOrder = 15;
+    this.singleGroup.add(this.singleMesh, this.singleBorder);
+    this.viewer.scene.add(this.singleGroup);
+
     this.gizmoGroup = new THREE.Group();
     this.gizmoGroup.visible = false;
     this.viewer.scene.add(this.gizmoGroup);
 
-    // Wireframe visual box helper in Three.js world space
     const boxGeom = new THREE.BoxGeometry(1, 1, 1);
     const edges = new THREE.EdgesGeometry(boxGeom);
     const edgeMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85 });
     this.boxHelper = new THREE.LineSegments(edges, edgeMat);
     this.gizmoGroup.add(this.boxHelper);
 
-    // 6 face highlight planes + 6 interactive 3D arrow-pad drag handles
     this.faceItems = [];
     this.pickableHandles = [];
     this._buildFaceGizmos();
 
-    // Drag state
     this.raycaster = new THREE.Raycaster();
     this.pointer = new THREE.Vector2();
     this.hoveredItem = null;
-    this.activeDrag = null; // { item, dragPlane, startHit, startVal }
+    this.activeDrag = null;
     this._suppressNextPointerUp = false;
 
     this._bindPointerEvents();
@@ -72,7 +94,6 @@ export class SectionManager {
     const up = new THREE.Vector3(0, 1, 0);
 
     for (const def of FACE_DEFS) {
-      // Translucent face highlight plane (visible on hover / drag)
       const faceMat = new THREE.MeshBasicMaterial({
         color: def.color,
         transparent: true,
@@ -82,11 +103,9 @@ export class SectionManager {
       });
       const faceMesh = new THREE.Mesh(planeGeom, faceMat);
       faceMesh.renderOrder = 15;
-      // Orient plane so its +Z normal aligns with def.normal
       faceMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), def.normal);
       this.gizmoGroup.add(faceMesh);
 
-      // Interactive 3D handle group (disk + outward arrow cone)
       const handleGroup = new THREE.Group();
       handleGroup.quaternion.setFromUnitVectors(up, def.normal);
 
@@ -104,7 +123,6 @@ export class SectionManager {
       cone.position.y = 0.5;
       cone.renderOrder = 25;
 
-      // Invisible larger hit sphere for effortless grabbing
       const hitMesh = new THREE.Mesh(
         new THREE.SphereGeometry(0.85, 10, 10),
         new THREE.MeshBasicMaterial({ visible: false })
@@ -131,7 +149,7 @@ export class SectionManager {
   }
 
   _hitTestHandles(clientX, clientY) {
-    if (!this.enabled || !this.showBox) return null;
+    if (!this.enabled || this.mode !== 'box' || !this.showBox) return null;
     this._getPointerNDC(clientX, clientY);
     this.raycaster.setFromCamera(this.pointer, this.viewer.camera);
     const hits = this.raycaster.intersectObjects(this.pickableHandles, false);
@@ -166,11 +184,10 @@ export class SectionManager {
   _bindPointerEvents() {
     const dom = this.viewer.renderer.domElement;
 
-    // Capture phase so section handle drags cleanly take priority over OrbitControls & object picking
     dom.addEventListener(
       'pointerdown',
       (e) => {
-        if (e.button !== 0 || !this.enabled || !this.showBox) return;
+        if (e.button !== 0 || !this.enabled || this.mode !== 'box' || !this.showBox) return;
         const item = this._hitTestHandles(e.clientX, e.clientY);
         if (!item) return;
 
@@ -241,7 +258,7 @@ export class SectionManager {
         return;
       }
 
-      if (this.enabled && this.showBox) {
+      if (this.enabled && this.mode === 'box' && this.showBox) {
         const rect = dom.getBoundingClientRect();
         if (
           e.clientX >= rect.left &&
@@ -271,7 +288,6 @@ export class SectionManager {
     window.addEventListener('pointerup', endDrag);
     window.addEventListener('pointercancel', endDrag);
 
-    // Suppress canvas pointerup click immediately after finishing a handle drag
     dom.addEventListener(
       'pointerup',
       (e) => {
@@ -296,6 +312,7 @@ export class SectionManager {
       spBBox[5] + pad,
     ];
     this.current = [...this.bounds];
+    this.singleRatio = 0.72;
     const maxSpan = Math.max(
       this.bounds[3] - this.bounds[0],
       this.bounds[4] - this.bounds[1],
@@ -306,33 +323,79 @@ export class SectionManager {
     this.setEnabled(false);
   }
 
+  setMode(mode) {
+    this.mode = mode === 'box' ? 'box' : 'single';
+    if (this.enabled) this.setEnabled(true);
+    if (this.onChange) this.onChange();
+  }
+
+  setSingleAxis(axis) {
+    this.singleAxis = axis === 'x' || axis === 'y' ? axis : 'z';
+    if (this.enabled && this.mode === 'single') {
+      this._updateSinglePlane();
+      this.viewer.requestRender(2);
+    }
+    if (this.onChange) this.onChange();
+  }
+
+  setSingleFlip(flip) {
+    this.singleFlip = Boolean(flip);
+    if (this.enabled && this.mode === 'single') {
+      this._updateSinglePlane();
+      this.viewer.requestRender(2);
+    }
+  }
+
+  setSingleRatio(ratio) {
+    this.singleRatio = Math.max(0, Math.min(1, Number(ratio)));
+    if (this.enabled && this.mode === 'single') {
+      this._updateSinglePlane();
+      this.viewer.requestRender(2);
+    }
+    if (this.onChange) this.onChange();
+  }
+
+  getSingleValue() {
+    const idx = this.singleAxis === 'x' ? 0 : this.singleAxis === 'y' ? 1 : 2;
+    return this.bounds[idx] + (this.bounds[idx + 3] - this.bounds[idx]) * this.singleRatio;
+  }
+
   setEnabled(enabled) {
     this.enabled = Boolean(enabled);
     this.viewer.renderer.localClippingEnabled = this.enabled;
-    this.gizmoGroup.visible = this.enabled && this.showBox;
-    if (this.enabled) {
+    if (!this.enabled) {
+      this._setHovered(null);
+      this.gizmoGroup.visible = false;
+      this.singleGroup.visible = false;
+      this.viewer.setClippingPlanes([]);
+    } else if (this.mode === 'single') {
+      this._setHovered(null);
+      this.gizmoGroup.visible = false;
+      this.singleGroup.visible = this.showBox;
+      this._updateSinglePlane();
+      this.viewer.setClippingPlanes([this.singlePlane]);
+    } else {
+      this.singleGroup.visible = false;
+      this.gizmoGroup.visible = this.showBox;
       this._updatePlanes();
       this.viewer.setClippingPlanes(this.planes);
-    } else {
-      this._setHovered(null);
-      this.viewer.setClippingPlanes([]);
     }
     this.viewer.requestRender(2);
   }
 
   setShowBox(show) {
     this.showBox = Boolean(show);
-    this.gizmoGroup.visible = this.enabled && this.showBox;
+    this.gizmoGroup.visible = this.enabled && this.mode === 'box' && this.showBox;
+    this.singleGroup.visible = this.enabled && this.mode === 'single' && this.showBox;
     if (!this.showBox) this._setHovered(null);
     this.viewer.requestRender(2);
   }
 
   setRange(axis, minVal, maxVal) {
-    // axis: 'x' | 'y' | 'z' in SmartPlant 3D coordinates
     const idx = axis === 'x' ? 0 : axis === 'y' ? 1 : 2;
     this.current[idx] = Math.min(minVal, maxVal - 0.05);
     this.current[idx + 3] = Math.max(maxVal, minVal + 0.05);
-    if (this.enabled) {
+    if (this.enabled && this.mode === 'box') {
       this._updatePlanes();
       this.viewer.requestRender(2);
     }
@@ -340,28 +403,76 @@ export class SectionManager {
 
   reset() {
     this.current = [...this.bounds];
+    this.singleRatio = 1.0;
     if (this.enabled) {
-      this._updatePlanes();
+      if (this.mode === 'single') this._updateSinglePlane();
+      else this._updatePlanes();
       this.viewer.requestRender(2);
     }
   }
 
   getState() {
-    return { enabled: this.enabled, current: [...this.current] };
+    return {
+      enabled: this.enabled,
+      mode: this.mode,
+      singleAxis: this.singleAxis,
+      singleFlip: this.singleFlip,
+      singleRatio: this.singleRatio,
+      current: [...this.current],
+    };
   }
 
   applyState(st) {
     if (!st) return;
+    if (st.mode) this.mode = st.mode;
+    if (st.singleAxis) this.singleAxis = st.singleAxis;
+    if (st.singleFlip !== undefined) this.singleFlip = Boolean(st.singleFlip);
+    if (typeof st.singleRatio === 'number') this.singleRatio = st.singleRatio;
     if (Array.isArray(st.current) && st.current.length === 6) {
       this.current = [...st.current];
     }
     this.setEnabled(Boolean(st.enabled));
   }
 
+  _updateSinglePlane() {
+    const p = this.viewer.modelGroup.position;
+    const [bMinX, bMinY, bMinZ, bMaxX, bMaxY, bMaxZ] = this.bounds;
+    const wMinX = bMinX + p.x, wMaxX = bMaxX + p.x;
+    const wMinY = bMinZ + p.y, wMaxY = bMaxZ + p.y;
+    const wMinZ = -bMaxY + p.z, wMaxZ = -bMinY + p.z;
+
+    const sx = Math.max(2, (wMaxX - wMinX) * 1.15);
+    const sy = Math.max(2, (wMaxY - wMinY) * 1.15);
+    const sz = Math.max(2, (wMaxZ - wMinZ) * 1.15);
+    const cx = (wMinX + wMaxX) * 0.5;
+    const cy = (wMinY + wMaxY) * 0.5;
+    const cz = (wMinZ + wMaxZ) * 0.5;
+
+    const spVal = this.getSingleValue();
+    const sgn = this.singleFlip ? 1 : -1;
+
+    if (this.singleAxis === 'z') {
+      const wy = spVal + p.y;
+      this.singlePlane.set(new THREE.Vector3(0, sgn, 0), -sgn * wy);
+      this.singleGroup.position.set(cx, wy, cz);
+      this.singleGroup.rotation.set(-Math.PI / 2, 0, 0);
+      this.singleGroup.scale.set(sx, sz, 1);
+    } else if (this.singleAxis === 'x') {
+      const wx = spVal + p.x;
+      this.singlePlane.set(new THREE.Vector3(sgn, 0, 0), -sgn * wx);
+      this.singleGroup.position.set(wx, cy, cz);
+      this.singleGroup.rotation.set(0, Math.PI / 2, 0);
+      this.singleGroup.scale.set(sz, sy, 1);
+    } else {
+      const wz = -spVal + p.z;
+      this.singlePlane.set(new THREE.Vector3(0, 0, -sgn), sgn * wz);
+      this.singleGroup.position.set(cx, cy, wz);
+      this.singleGroup.rotation.set(0, 0, 0);
+      this.singleGroup.scale.set(sx, sy, 1);
+    }
+  }
+
   _updatePlanes() {
-    // Convert SP3D [minX, minY, minZ]..[maxX, maxY, maxZ] to Three.js world space
-    // modelGroup has rotation.x = -PI/2 and position = (-cx, -minZ_model, cy)
-    // So worldX = spX + pos.x, worldY = spZ + pos.y, worldZ = -spY + pos.z
     const p = this.viewer.modelGroup.position;
     const [spMinX, spMinY, spMinZ, spMaxX, spMaxY, spMaxZ] = this.current;
 
@@ -372,7 +483,6 @@ export class SectionManager {
     const wMinZ = -spMaxY + p.z;
     const wMaxZ = -spMinY + p.z;
 
-    // Three.js clips points where normal.dot(point) + constant < 0
     this.planes[0].set(new THREE.Vector3(1, 0, 0), -wMinX);
     this.planes[1].set(new THREE.Vector3(-1, 0, 0), wMaxX);
     this.planes[2].set(new THREE.Vector3(0, 1, 0), -wMinY);
@@ -380,7 +490,6 @@ export class SectionManager {
     this.planes[4].set(new THREE.Vector3(0, 0, 1), -wMinZ);
     this.planes[5].set(new THREE.Vector3(0, 0, -1), wMaxZ);
 
-    // Update visual wireframe box
     const sx = Math.max(0.01, wMaxX - wMinX);
     const sy = Math.max(0.01, wMaxY - wMinY);
     const sz = Math.max(0.01, wMaxZ - wMinZ);
@@ -391,7 +500,6 @@ export class SectionManager {
     this.boxHelper.scale.set(sx, sy, sz);
     this.boxHelper.position.set(cx, cy, cz);
 
-    // Update the 6 face highlight planes and center drag handles
     for (const item of this.faceItems) {
       const k = item.def.key;
       if (k === 'xMin') {

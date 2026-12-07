@@ -9,6 +9,9 @@ import { ViewCube } from './viewer/viewCube.js';
 import { getCachedModel, setCachedModel, MAX_CACHE_FILE_BYTES } from './utils/modelCache.js';
 import { getSp3dIconHtml } from './utils/sp3dIcons.js';
 
+const EYE_ON_SVG = `<svg viewBox="0 0 20 20" fill="none"><path d="M2.5 10s2.8-4.6 7.5-4.6 7.5 4.6 7.5 4.6-2.8 4.6-7.5 4.6S2.5 10 2.5 10z" stroke="currentColor" stroke-width="1.5"/><circle cx="10" cy="10" r="2.2" fill="currentColor"/></svg>`;
+const EYE_OFF_SVG = `<svg viewBox="0 0 20 20" fill="none"><path d="M2.5 10s2.8-4.6 7.5-4.6 7.5 4.6 7.5 4.6-2.8 4.6-7.5 4.6S2.5 10 2.5 10z" stroke="currentColor" stroke-width="1.4" opacity="0.55"/><path d="M4 16L16 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`;
+
 const state = {
   vueData: null,
   xmlData: null,
@@ -19,12 +22,13 @@ const state = {
   selectedId: null,
   discColorOverride: false,
   clashes: [],
-  selectionSets: [], // { id, name, ids: number[] }
+  selectionSets: [],
 };
 
 const el = {
   viewport: document.getElementById('viewport'),
   labelLayer: document.getElementById('labelLayer'),
+  perfToast: document.getElementById('perfToast'),
   walkHint: document.getElementById('walkHint'),
   dropOverlay: document.getElementById('dropOverlay'),
   loadingOverlay: document.getElementById('loadingOverlay'),
@@ -34,7 +38,15 @@ const el = {
   loadingDetail: document.getElementById('loadingDetail'),
   fileInput: document.getElementById('fileInput'),
   importJsonInput: document.getElementById('importJsonInput'),
+  rightPanel: document.getElementById('rightPanel'),
+  btnToggleRight: document.getElementById('btnToggleRight'),
   btnOpen: document.getElementById('btnOpen'),
+  btnHomeTop: document.getElementById('btnHomeTop'),
+  walkSpeed: document.getElementById('walkSpeed'),
+  walkSpeedVal: document.getElementById('walkSpeedVal'),
+  groundMode: document.getElementById('groundMode'),
+  chkShadows: document.getElementById('chkShadows'),
+  chkEdges: document.getElementById('chkEdges'),
   navMode: document.getElementById('navMode'),
   projMode: document.getElementById('projMode'),
   btnFitAll: document.getElementById('btnFitAll'),
@@ -46,7 +58,7 @@ const el = {
   btnShowAll: document.getElementById('btnShowAll'),
   btnToolSection: document.getElementById('btnToolSection'),
   btnToolMeasure: document.getElementById('btnToolMeasure'),
-  btnToolCoords: document.getElementById('btnToolCoords'),
+  btnToolClash: document.getElementById('btnToolClash'),
   btnToolPin: document.getElementById('btnToolPin'),
   btnSnapshot: document.getElementById('btnSnapshot'),
   btnAudit: document.getElementById('btnAudit'),
@@ -59,10 +71,12 @@ const el = {
   leftTabBtns: document.querySelectorAll('[data-left-tab]'),
   rightTabBtns: document.querySelectorAll('[data-right-tab]'),
   rightTabPanes: document.querySelectorAll('.right-tab-pane'),
-  viewButtons: document.querySelectorAll('[data-view]'),
   // Section controls
   secEnable: document.getElementById('secEnable'),
   secShowBox: document.getElementById('secShowBox'),
+  secModeSingle: document.getElementById('secModeSingle'),
+  secModeBox: document.getElementById('secModeBox'),
+  secBoxSliders: document.getElementById('secBoxSliders'),
   secReset: document.getElementById('secReset'),
   secXMin: document.getElementById('secXMin'),
   secXMax: document.getElementById('secXMax'),
@@ -73,7 +87,22 @@ const el = {
   secXVal: document.getElementById('secXVal'),
   secYVal: document.getElementById('secYVal'),
   secZVal: document.getElementById('secZVal'),
-  // Measure controls
+  // Quick Single-Plane Slice Rail
+  quickSliceRail: document.getElementById('quickSliceRail'),
+  qsAxisBtns: document.querySelectorAll('[data-qs-axis]'),
+  qsSlider: document.getElementById('qsSlider'),
+  qsVal: document.getElementById('qsVal'),
+  qsFlip: document.getElementById('qsFlip'),
+  qsToBox: document.getElementById('qsToBox'),
+  // Measure Card (Bottom-Right Floating) & Tab controls
+  measureCard: document.getElementById('measureCard'),
+  mcModeBtns: document.querySelectorAll('[data-m-mode]'),
+  mcLockBtns: document.querySelectorAll('[data-m-lock]'),
+  mcUnit: document.getElementById('mcUnit'),
+  mcClose: document.getElementById('mcClose'),
+  mcShowXYZ: document.getElementById('mcShowXYZ'),
+  mcUndo: document.getElementById('mcUndo'),
+  mcClear: document.getElementById('mcClear'),
   mBtnDist: document.getElementById('mBtnDist'),
   mBtnCoord: document.getElementById('mBtnCoord'),
   mBtnClear: document.getElementById('mBtnClear'),
@@ -102,12 +131,36 @@ let sectionMgr = null;
 let measureMgr = null;
 let vpMgr = null;
 let viewCube = null;
+let perfToastTimer = null;
+
+function ensureRightPanelOpen() {
+  if (el.rightPanel.classList.contains('collapsed')) {
+    el.rightPanel.classList.remove('collapsed');
+    el.btnToggleRight?.classList.add('active');
+  }
+}
+
+function showPerfToast(text) {
+  if (!el.perfToast) return;
+  el.perfToast.textContent = text;
+  el.perfToast.classList.remove('hidden');
+  el.perfToast.style.opacity = '1';
+  clearTimeout(perfToastTimer);
+  perfToastTimer = setTimeout(() => {
+    el.perfToast.style.opacity = '0';
+    setTimeout(() => el.perfToast.classList.add('hidden'), 320);
+  }, 3600);
+}
 
 const viewer = new SceneManager(el.viewport, {
   onSelect(id) {
     state.selectedId = id;
     renderInspector(id);
     highlightTreeSelection(id);
+    if (id !== null) {
+      switchRightTab('inspector');
+      ensureRightPanelOpen();
+    }
   },
   onRender() {
     if (measureMgr) measureMgr.updateLabels();
@@ -134,7 +187,7 @@ const viewer = new SceneManager(el.viewport, {
   },
 });
 
-sectionMgr = new SectionManager(viewer, syncSectionSliders);
+sectionMgr = new SectionManager(viewer, syncSectionUI);
 measureMgr = new MeasureManager(viewer, el.labelLayer, renderMeasureList);
 vpMgr = new ViewpointManager(viewer, sectionMgr, el.labelLayer, renderViewpointList);
 viewCube = new ViewCube(el.viewport.parentElement, viewer);
@@ -190,7 +243,6 @@ function parseVueInWorker(file, onProgress, onStage) {
       };
       parseWorkerInstance.addEventListener('message', handleMsg);
       parseWorkerInstance.addEventListener('error', handleErr);
-      // Pass lightweight File handle so the main thread never holds a 200-600MB raw ArrayBuffer
       parseWorkerInstance.postMessage({ id, file });
     } catch {
       fallbackMain();
@@ -231,18 +283,21 @@ function switchRightTab(tab) {
 }
 
 function setActiveTool(tool) {
-  // tool: 'none' | 'distance' | 'coords' | 'pin'
-  measureMgr.setMode(tool === 'distance' || tool === 'coords' ? tool : 'none');
+  const isMeasure = ['distance', 'chain', 'angle', 'coords'].includes(tool);
+  measureMgr.setMode(isMeasure ? tool : 'none');
   vpMgr.setPinMode(tool === 'pin');
-  viewer.renderer.domElement.style.cursor =
-    tool === 'distance' || tool === 'coords' ? 'crosshair' : tool === 'pin' ? 'copy' : '';
+  viewer.renderer.domElement.style.cursor = isMeasure ? 'crosshair' : tool === 'pin' ? 'copy' : '';
 
-  el.btnToolMeasure.classList.toggle('active', tool === 'distance');
-  el.btnToolCoords.classList.toggle('active', tool === 'coords');
+  el.btnToolMeasure.classList.toggle('active', isMeasure);
   el.btnToolPin.classList.toggle('active', tool === 'pin');
-  el.mBtnDist.classList.toggle('active', tool === 'distance');
-  el.mBtnCoord.classList.toggle('active', tool === 'coords');
-  el.btnPlacePin.classList.toggle('active', tool === 'pin');
+  el.mBtnDist?.classList.toggle('active', tool === 'distance');
+  el.mBtnCoord?.classList.toggle('active', tool === 'coords');
+  el.btnPlacePin?.classList.toggle('active', tool === 'pin');
+
+  el.measureCard.classList.toggle('hidden', !isMeasure);
+  if (isMeasure) {
+    el.mcModeBtns.forEach((b) => b.classList.toggle('active', b.dataset.mMode === tool));
+  }
 }
 
 function readFileWithProgress(file, mode, onProgress) {
@@ -330,7 +385,6 @@ async function handleFiles(fileList) {
             updateLoading(`后台线程读取 ${vueFile.name}`, readBase + readSpan * 0.5, detail);
           }
         );
-        // Only persist models <= 64 MB to IndexedDB to avoid structured-clone OOM spikes on huge plants
         if (canCache) {
           await setCachedModel(vueFile, state.vueData);
         }
@@ -347,29 +401,30 @@ async function handleFiles(fileList) {
         updateLoading(`构建合批三维场景`, buildBase + (percent / 100) * buildSpan, `合并渲染批次 ${current} / ${total}`);
       });
 
-      // Update Model Completeness Audit badge
-      updateAuditBadge();
+      el.chkEdges.checked = viewer._edgesBuilt && viewer.edgesEnabled;
+      el.chkShadows.checked = viewer.shadowsEnabled;
 
-      // Initialize Section Box & Clash dropdowns for new model
+      updateAuditBadge();
       sectionMgr.initFromModelBBox(state.vueData.bbox);
-      syncSectionSliders();
+      syncSectionUI();
       populateClashDisciplines();
       measureMgr.clearAll();
       state.clashes = [];
       renderClashList();
 
-      const elapsed = (performance.now() - tStart).toFixed(0);
+      const elapsed = Math.round(performance.now() - tStart);
       const s = state.vueData.stats;
       const xmlMatched = countXmlMatches();
+      showPerfToast(`${fromCache ? '缓存载入' : '解析载入'} ${elapsed} ms · ${s.objectCount} 对象`);
       setStatus(
-        `已加载 ${vueFile.name}${fromCache ? ' [缓存秒开]' : ''} (${state.vueData.header.sourceApp} ${state.vueData.header.version}) · 耗时 ${elapsed} ms`,
-        `对象: ${s.objectCount} | 三角面: ${s.totalTriangles.toLocaleString()} | 绘制批次: ${viewer.drawCallCount}${state.xmlData ? ` | XML匹配: ${xmlMatched}` : ''}`
+        `已加载 ${vueFile.name} (${state.vueData.header.sourceApp} ${state.vueData.header.version})`,
+        `对象: ${s.objectCount} | 三角面: ${s.totalTriangles.toLocaleString()} | 批次: ${viewer.drawCallCount}${state.xmlData ? ` | XML: ${xmlMatched}` : ''}`
       );
     } else if (xmlFile && state.vueData) {
       const s = state.vueData.stats;
       setStatus(
         `已关联属性文件 ${xmlFile.name}`,
-        `对象: ${s.objectCount} | 三角面: ${s.totalTriangles.toLocaleString()} | 绘制批次: ${viewer.drawCallCount} | XML匹配: ${countXmlMatches()}`
+        `对象: ${s.objectCount} | 三角面: ${s.totalTriangles.toLocaleString()} | XML匹配: ${countXmlMatches()}`
       );
     }
 
@@ -409,8 +464,8 @@ function getDisplayName(vueObj) {
   return vueObj.uid || `Object #${vueObj.id}`;
 }
 
-/* ================= Section Box UI ================= */
-function syncSectionSliders() {
+/* ================= Section UI (Single Quick-Slice + 6-Plane Box) ================= */
+function syncSectionUI() {
   const b = sectionMgr.bounds;
   const c = sectionMgr.current;
   const cfg = [
@@ -427,6 +482,17 @@ function syncSectionSliders() {
   }
   el.secEnable.checked = sectionMgr.enabled;
   el.btnToolSection.classList.toggle('active', sectionMgr.enabled);
+  el.secModeSingle.classList.toggle('active', sectionMgr.mode === 'single');
+  el.secModeBox.classList.toggle('active', sectionMgr.mode === 'box');
+  el.secBoxSliders.classList.toggle('hidden', sectionMgr.mode !== 'box');
+
+  const showRail = sectionMgr.enabled && sectionMgr.mode === 'single';
+  el.quickSliceRail.classList.toggle('hidden', !showRail);
+  if (showRail) {
+    el.qsSlider.value = String(sectionMgr.singleRatio);
+    el.qsVal.textContent = `${sectionMgr.getSingleValue().toFixed(1)}m`;
+    el.qsAxisBtns.forEach((btn) => btn.classList.toggle('active', btn.dataset.qsAxis === sectionMgr.singleAxis));
+  }
 }
 
 /* ================= Clash Detective UI ================= */
@@ -439,7 +505,6 @@ function populateClashDisciplines() {
   }
   el.clashDiscA.innerHTML = opts.join('');
   el.clashDiscB.innerHTML = opts.join('');
-  // Default to Piping vs Structure if present
   const names = state.vueData.disciplines.map((d) => d.name);
   if (names.includes('Piping')) el.clashDiscA.value = 'Piping';
   if (names.includes('Structure')) el.clashDiscB.value = 'Structure';
@@ -482,15 +547,23 @@ function renderMeasureList(list) {
     return;
   }
   el.measureList.innerHTML = '';
+  const fmt = (v) => (measureMgr.unit === 'mm' ? `${Math.round(v * 1000).toLocaleString()} mm` : `${v.toFixed(3)} m`);
   for (const m of list) {
     const card = document.createElement('div');
     card.className = 'review-card';
-    const body =
-      m.type === 'distance'
-        ? `<div class="review-card-head"><span>测距 #${m.id}: ${m.dist.toFixed(3)} m</span><button class="btn sm del-m">删除</button></div>
-           <div class="review-card-sub mono">ΔX:${m.dx.toFixed(3)}  ΔY:${m.dy.toFixed(3)}  ΔZ:${m.dz.toFixed(3)} m</div>`
-        : `<div class="review-card-head"><span>坐标 #${m.id}</span><button class="btn sm del-m">删除</button></div>
-           <div class="review-card-sub mono">E:${m.p1.spPoint[0].toFixed(3)}  N:${m.p1.spPoint[1].toFixed(3)}  EL:${m.p1.spPoint[2].toFixed(3)} m</div>`;
+    let body = '';
+    if (m.type === 'distance') {
+      body = `<div class="review-card-head"><span>测距 #${m.id}: ${fmt(m.dist)}</span><button class="btn sm del-m">删除</button></div>
+              <div class="review-card-sub mono">ΔX:${fmt(m.dx)}  ΔY:${fmt(m.dy)}  ΔZ:${fmt(m.dz)}</div>`;
+    } else if (m.type === 'chain') {
+      body = `<div class="review-card-head"><span>连续 #${m.id}: ${fmt(m.dist)}</span><button class="btn sm del-m">删除</button></div>
+              <div class="review-card-sub mono">共 ${Math.max(0, m.points.length - 1)} 段折线</div>`;
+    } else if (m.type === 'angle') {
+      body = `<div class="review-card-head"><span>角度 #${m.id}: ${m.angleDeg.toFixed(2)}°</span><button class="btn sm del-m">删除</button></div>`;
+    } else {
+      body = `<div class="review-card-head"><span>坐标 #${m.id}</span><button class="btn sm del-m">删除</button></div>
+              <div class="review-card-sub mono">E:${fmt(m.p1.spPoint[0])}  N:${fmt(m.p1.spPoint[1])}  EL:${fmt(m.p1.spPoint[2])}</div>`;
+    }
     card.innerHTML = body;
     card.querySelector('.del-m').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -524,7 +597,7 @@ function renderViewpointList(list) {
     `;
     card.addEventListener('click', () => {
       vpMgr.activateViewpoint(vp.id);
-      syncSectionSliders();
+      syncSectionUI();
     });
     card.querySelector('.st-btn').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -539,6 +612,29 @@ function renderViewpointList(list) {
 }
 
 /* ================= Left Panel (Disciplines / XML / Find & Sets) ================= */
+function createEyeToggle(initialVisible, onToggle, title = '显示/隐藏') {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = initialVisible ? 'eye-btn' : 'eye-btn is-off';
+  btn.dataset.visible = initialVisible ? '1' : '0';
+  btn.title = title;
+  btn.innerHTML = initialVisible ? EYE_ON_SVG : EYE_OFF_SVG;
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const next = btn.dataset.visible !== '1';
+    setEyeState(btn, next);
+    onToggle(next);
+  });
+  return btn;
+}
+
+function setEyeState(btn, visible) {
+  btn.dataset.visible = visible ? '1' : '0';
+  btn.classList.toggle('is-off', !visible);
+  btn.innerHTML = visible ? EYE_ON_SVG : EYE_OFF_SVG;
+}
+
 function renderLeftPanel() {
   el.treeContent.innerHTML = '';
   el.leftSearchWrap.classList.toggle('hidden', state.leftTab === 'sets');
@@ -576,11 +672,11 @@ function renderLeftPanel() {
       details.open = Boolean(q) || objs.length <= 30;
 
       const summary = document.createElement('summary');
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = !viewer.disciplineHidden.has(discName);
-      cb.addEventListener('click', (e) => e.stopPropagation());
-      cb.addEventListener('change', () => viewer.setDisciplineVisible(discName, cb.checked));
+      const eyeBtn = createEyeToggle(
+        !viewer.disciplineHidden.has(discName),
+        (vis) => viewer.setDisciplineVisible(discName, vis),
+        '显示/隐藏该专业'
+      );
 
       const label = document.createElement('span');
       label.className = 'group-label';
@@ -590,7 +686,7 @@ function renderLeftPanel() {
       badge.className = 'badge';
       badge.textContent = String(objs.length);
 
-      summary.append(cb, label, badge);
+      summary.append(eyeBtn, label, badge);
       details.appendChild(summary);
 
       const list = document.createElement('div');
@@ -656,7 +752,6 @@ function renderLeftPanel() {
           state.vueByUid.get(node.normalizedUid.toLowerCase()) ||
           null;
 
-    // Precompute 3D vueObj IDs for each subtree so folders can show counts, highlight, and toggle visibility
     const subtreeIdsMap = new WeakMap();
     const collectSubtreeIds = (node) => {
       const ids = [];
@@ -698,7 +793,6 @@ function renderLeftPanel() {
       if (childNodes.length > 0) {
         const det = document.createElement('details');
         det.className = 'tree-group plant-node';
-        // Auto-expand virtual Plant -> Area -> Unit chain so discipline systems are immediately visible
         det.open = Boolean(q) || node.isVirtual || depth < 1;
 
         const sum = document.createElement('summary');
@@ -708,18 +802,15 @@ function renderLeftPanel() {
         }
 
         if (subtreeIds.length > 0) {
-          const cb = document.createElement('input');
-          cb.type = 'checkbox';
-          cb.checked = true;
-          cb.title = '显示/隐藏该分支下全部构件';
-          cb.addEventListener('click', (e) => e.stopPropagation());
-          cb.addEventListener('change', () => {
-            viewer.setObjectsVisible(subtreeIds, cb.checked);
-            det.querySelectorAll('input[type="checkbox"]').forEach((childCb) => {
-              childCb.checked = cb.checked;
-            });
-          });
-          sum.appendChild(cb);
+          const eyeBtn = createEyeToggle(
+            true,
+            (vis) => {
+              viewer.setObjectsVisible(subtreeIds, vis);
+              det.querySelectorAll('.eye-btn').forEach((childEye) => setEyeState(childEye, vis));
+            },
+            '显示/隐藏该分支下全部构件'
+          );
+          sum.appendChild(eyeBtn);
         }
 
         const iconWrap = document.createElement('span');
@@ -889,7 +980,6 @@ function highlightTreeSelection(id) {
     target.scrollIntoView({ block: 'nearest' });
   }
 }
-
 
 function updateAuditBadge() {
   const diag = state.vueData?.diagnostics;
@@ -1065,6 +1155,16 @@ el.fileInput.addEventListener('change', (e) => {
   e.target.value = '';
 });
 
+el.btnHomeTop.addEventListener('click', () => viewer.fitToModel());
+el.walkSpeed.addEventListener('input', () => {
+  const pct = Number(el.walkSpeed.value);
+  el.walkSpeedVal.textContent = `${pct}%`;
+  viewer.setWalkSpeedFactor(pct / 100);
+});
+el.groundMode.addEventListener('change', (e) => viewer.setGroundMode(e.target.value));
+el.chkShadows.addEventListener('change', () => viewer.setShadowsEnabled(el.chkShadows.checked));
+el.chkEdges.addEventListener('change', () => viewer.setEdgesEnabled(el.chkEdges.checked));
+
 el.navMode.addEventListener('change', (e) => {
   viewer.setNavMode(e.target.value);
   el.walkHint.classList.toggle('hidden', e.target.value !== 'walk');
@@ -1076,7 +1176,6 @@ el.projMode.addEventListener('change', (e) => {
 });
 el.btnFitAll.addEventListener('click', () => viewer.fitToModel());
 el.btnFitSel.addEventListener('click', () => viewer.fitToSelected());
-el.viewButtons.forEach((b) => b.addEventListener('click', () => viewer.setStandardView(b.dataset.view)));
 
 el.renderMode.addEventListener('change', (e) => {
   viewer.applyRenderMode(e.target.value);
@@ -1093,25 +1192,25 @@ el.btnIsolate.addEventListener('click', () => viewer.isolateSelected());
 el.btnHide.addEventListener('click', () => viewer.hideSelected());
 el.btnShowAll.addEventListener('click', () => {
   viewer.showAll();
-  el.treeContent.querySelectorAll('input[type="checkbox"]').forEach((c) => (c.checked = true));
+  el.treeContent.querySelectorAll('.eye-btn').forEach((btn) => setEyeState(btn, true));
 });
 
-// Quick toolbar review tools
+// Bottom Dock review tools
 el.btnToolSection.addEventListener('click', () => {
-  switchRightTab('section');
   sectionMgr.setEnabled(!sectionMgr.enabled);
-  syncSectionSliders();
+  syncSectionUI();
 });
 el.btnToolMeasure.addEventListener('click', () => {
-  switchRightTab('measure');
-  setActiveTool(measureMgr.mode === 'distance' ? 'none' : 'distance');
+  const isOpen = !el.measureCard.classList.contains('hidden');
+  setActiveTool(isOpen ? 'none' : 'distance');
 });
-el.btnToolCoords.addEventListener('click', () => {
-  switchRightTab('measure');
-  setActiveTool(measureMgr.mode === 'coords' ? 'none' : 'coords');
+el.btnToolClash.addEventListener('click', () => {
+  switchRightTab('clash');
+  ensureRightPanelOpen();
 });
 el.btnToolPin.addEventListener('click', () => {
   switchRightTab('viewpoints');
+  ensureRightPanelOpen();
   setActiveTool(vpMgr.pinMode ? 'none' : 'pin');
 });
 el.btnSnapshot.addEventListener('click', () => {
@@ -1123,31 +1222,58 @@ el.btnSnapshot.addEventListener('click', () => {
 });
 el.btnAudit.addEventListener('click', () => {
   switchRightTab('inspector');
+  ensureRightPanelOpen();
   viewer.selectObject(null);
   renderInspector(null);
 });
 
-// Section sliders
+// Quick Single-Plane Slice Rail events
+el.qsAxisBtns.forEach((btn) => {
+  btn.addEventListener('click', () => {
+    sectionMgr.setSingleAxis(btn.dataset.qsAxis);
+    syncSectionUI();
+  });
+});
+el.qsSlider.addEventListener('input', () => {
+  sectionMgr.setSingleRatio(parseFloat(el.qsSlider.value));
+});
+el.qsFlip.addEventListener('click', () => sectionMgr.setSingleFlip(!sectionMgr.singleFlip));
+el.qsToBox.addEventListener('click', () => {
+  sectionMgr.setMode('box');
+  switchRightTab('section');
+  ensureRightPanelOpen();
+  syncSectionUI();
+});
+
+// Section tab controls
 el.secEnable.addEventListener('change', () => {
   sectionMgr.setEnabled(el.secEnable.checked);
-  el.btnToolSection.classList.toggle('active', sectionMgr.enabled);
+  syncSectionUI();
 });
 el.secShowBox.addEventListener('change', () => sectionMgr.setShowBox(el.secShowBox.checked));
+el.secModeSingle.addEventListener('click', () => {
+  sectionMgr.setMode('single');
+  if (!sectionMgr.enabled) sectionMgr.setEnabled(true);
+  syncSectionUI();
+});
+el.secModeBox.addEventListener('click', () => {
+  sectionMgr.setMode('box');
+  if (!sectionMgr.enabled) sectionMgr.setEnabled(true);
+  syncSectionUI();
+});
 el.secReset.addEventListener('click', () => {
   sectionMgr.reset();
-  syncSectionSliders();
+  syncSectionUI();
 });
 const bindSecAxis = (axis, minEl, maxEl, valEl) => {
   const onSlide = () => {
-    if (!sectionMgr.enabled) {
-      sectionMgr.setEnabled(true);
-      el.secEnable.checked = true;
-      el.btnToolSection.classList.add('active');
-    }
+    if (!sectionMgr.enabled) sectionMgr.setEnabled(true);
+    if (sectionMgr.mode !== 'box') sectionMgr.setMode('box');
     const lo = parseFloat(minEl.value);
     const hi = parseFloat(maxEl.value);
     sectionMgr.setRange(axis, Math.min(lo, hi), Math.max(lo, hi));
     valEl.textContent = `${Math.min(lo, hi).toFixed(2)} ~ ${Math.max(lo, hi).toFixed(2)} m`;
+    syncSectionUI();
   };
   minEl.addEventListener('input', onSlide);
   maxEl.addEventListener('input', onSlide);
@@ -1156,10 +1282,31 @@ bindSecAxis('x', el.secXMin, el.secXMax, el.secXVal);
 bindSecAxis('y', el.secYMin, el.secYMax, el.secYVal);
 bindSecAxis('z', el.secZMin, el.secZMax, el.secZVal);
 
-// Measure tab buttons
-el.mBtnDist.addEventListener('click', () => setActiveTool(measureMgr.mode === 'distance' ? 'none' : 'distance'));
-el.mBtnCoord.addEventListener('click', () => setActiveTool(measureMgr.mode === 'coords' ? 'none' : 'coords'));
-el.mBtnClear.addEventListener('click', () => measureMgr.clearAll());
+// Bottom-Right CAD Measure Card events
+el.mcModeBtns.forEach((btn) => {
+  btn.addEventListener('click', () => setActiveTool(btn.dataset.mMode));
+});
+el.mcLockBtns.forEach((btn) => {
+  btn.addEventListener('click', () => {
+    el.mcLockBtns.forEach((x) => x.classList.remove('active'));
+    btn.classList.add('active');
+    measureMgr.setAxisLock(btn.dataset.mLock);
+  });
+});
+el.mcUnit.addEventListener('click', () => {
+  const next = measureMgr.unit === 'm' ? 'mm' : 'm';
+  el.mcUnit.textContent = next;
+  measureMgr.setUnit(next);
+});
+el.mcShowXYZ.addEventListener('change', () => measureMgr.setShowXYZ(el.mcShowXYZ.checked));
+el.mcUndo.addEventListener('click', () => measureMgr.undo());
+el.mcClear.addEventListener('click', () => measureMgr.clearAll());
+el.mcClose.addEventListener('click', () => setActiveTool('none'));
+
+// Measure tab buttons (synced)
+el.mBtnDist?.addEventListener('click', () => setActiveTool(measureMgr.mode === 'distance' ? 'none' : 'distance'));
+el.mBtnCoord?.addEventListener('click', () => setActiveTool(measureMgr.mode === 'coords' ? 'none' : 'coords'));
+el.mBtnClear?.addEventListener('click', () => measureMgr.clearAll());
 
 // Clash tab buttons
 el.btnRunClash.addEventListener('click', () => {
@@ -1220,7 +1367,7 @@ el.searchInput.addEventListener('input', (e) => {
   renderLeftPanel();
 });
 
-// Keyboard shortcuts (Navisworks-style)
+// Keyboard shortcuts
 window.addEventListener('keydown', (e) => {
   if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
   if (e.key === 'Escape') {
@@ -1252,6 +1399,7 @@ window.addEventListener('drop', (e) => {
 
 // Sync Three.js viewport background with Studio Dark / Light theme toggle
 window.addEventListener('viewvue:theme', (e) => {
+  if (viewer.groundMode === 'grass') return;
   const isLight = e.detail?.theme === 'light';
   if (viewer?.scene?.background) {
     viewer.scene.background.setHex(isLight ? 0xe7edf5 : 0x0b1019);

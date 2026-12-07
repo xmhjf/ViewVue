@@ -20,14 +20,11 @@ const DISCIPLINE_PALETTE = {
  *
  * Features:
  *  - Batched (discipline × material) BufferGeometries (~40-80 draw calls for huge models)
- *  - O(1) faceIndex -> vueObjectId picking with exact SmartPlant 3D coordinate readout
- *  - Real-time 6-plane Section Box clipping
- *  - Clash dual-color (Red/Green) highlight + Dim Others + auto-focus
- *  - Multi-object Selection Set highlight
- *  - Perspective / Orthographic camera toggle
- *  - Orbit & First-Person Walk/Fly navigation (WASD + Q/E + Shift)
- *  - Appearance Profiler (by-discipline color override & reset)
- *  - On-demand rendering with 2D projected HUD label/pin synchronization
+ *  - Soft real-time shadows + shadow-receiving ground (Grid / Procedural Grass / None)
+ *  - Toggleable crisp CAD crease edges (EdgesGeometry) for high structural clarity
+ *  - Smooth camera fly-to animations & adjustable walk speed
+ *  - O(1) faceIndex -> vueObjectId picking with triangle vertices for CAD snap measurement
+ *  - Two-level AABB picking for ultra-large models (>1.5M triangles)
  */
 export class SceneManager {
   constructor(container, callbacks = {}) {
@@ -35,7 +32,7 @@ export class SceneManager {
     this.callbacks = callbacks;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x0f141c);
+    this.scene.background = new THREE.Color(0x0b1019);
 
     const w = container.clientWidth || 800;
     const h = container.clientHeight || 600;
@@ -58,12 +55,13 @@ export class SceneManager {
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
-      stencil: true,
       powerPreference: 'high-performance',
       preserveDrawingBuffer: true,
     });
     this.renderer.setSize(w, h);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
@@ -71,6 +69,11 @@ export class SceneManager {
     this.controls.dampingFactor = 0.1;
     this.controls.screenSpacePanning = true;
     this.controls.maxDistance = 4000;
+
+    this.shadowsEnabled = true;
+    this.edgesEnabled = true;
+    this.groundMode = 'grid'; // 'grid' | 'grass' | 'none'
+    this.walkSpeedFactor = 1.0;
 
     this._setupLights();
     this._setupHelpers();
@@ -89,9 +92,20 @@ export class SceneManager {
     this.overlayGroup = new THREE.Group();
     this.modelGroup.add(this.overlayGroup);
 
+    this.edgeGroup = new THREE.Group();
+    this.modelGroup.add(this.edgeGroup);
+    this.edgeLineMat = new THREE.LineBasicMaterial({
+      color: 0x0f172a,
+      transparent: true,
+      opacity: 0.42,
+      clippingPlanes: this.clippingPlanes,
+    });
+    this._edgesBuilt = false;
+
     this.vueData = null;
     this.batches = [];
     this.lineBatches = [];
+    this.edgeBatches = [];
     this.objectSlices = new Map();
     this.hiddenPositionBackups = new Map();
     this.disciplineHidden = new Set();
@@ -103,9 +117,10 @@ export class SceneManager {
     this.modelBounds = new THREE.Box3();
     this.drawCallCount = 0;
 
-    // Navigation mode: 'orbit' | 'walk'
+    // Navigation & smooth fly-to animation
     this.navMode = 'orbit';
     this.pressedKeys = new Set();
+    this._flyAnim = null;
 
     this.raycaster = new THREE.Raycaster();
     this.pointer = new THREE.Vector2();
@@ -133,29 +148,134 @@ export class SceneManager {
   }
 
   _setupLights() {
-    const hemi = new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.95);
-    hemi.position.set(0, 100, 0);
-    this.scene.add(hemi);
+    this.hemiLight = new THREE.HemisphereLight(0xe0f2fe, 0x334155, 0.95);
+    this.hemiLight.position.set(0, 120, 0);
+    this.scene.add(this.hemiLight);
 
-    const dir1 = new THREE.DirectionalLight(0xffffff, 1.05);
-    dir1.position.set(80, 120, 60);
-    this.scene.add(dir1);
+    this.sunLight = new THREE.DirectionalLight(0xfffbeb, 1.15);
+    this.sunLight.position.set(60, 110, 50);
+    this.sunLight.castShadow = true;
+    this.sunLight.shadow.mapSize.set(2048, 2048);
+    this.sunLight.shadow.bias = -0.0004;
+    this.sunLight.shadow.normalBias = 0.025;
+    this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
 
-    const dir2 = new THREE.DirectionalLight(0x93c5fd, 0.5);
-    dir2.position.set(-70, 50, -80);
-    this.scene.add(dir2);
+    const fillLight = new THREE.DirectionalLight(0x93c5fd, 0.45);
+    fillLight.position.set(-70, 50, -80);
+    this.scene.add(fillLight);
 
-    const ambient = new THREE.AmbientLight(0xffffff, 0.25);
+    const ambient = new THREE.AmbientLight(0xffffff, 0.22);
     this.scene.add(ambient);
+  }
+
+  _createGrassTexture() {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#5c8f29';
+    ctx.fillRect(0, 0, 256, 256);
+    // Procedural organic grass speckles
+    for (let i = 0; i < 4200; i++) {
+      const x = Math.random() * 256;
+      const y = Math.random() * 256;
+      const tone = Math.random();
+      ctx.fillStyle = tone < 0.35 ? '#4c7c1f' : tone < 0.72 ? '#6ca432' : '#7cb53d';
+      ctx.fillRect(x, y, 2, 2 + Math.random() * 2);
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(36, 36);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    return tex;
   }
 
   _setupHelpers() {
     this.gridHelper = new THREE.GridHelper(120, 40, 0x334155, 0x1e293b);
-    this.gridHelper.position.y = -0.01;
+    this.gridHelper.position.y = -0.015;
     this.scene.add(this.gridHelper);
 
-    this.axesHelper = new THREE.AxesHelper(8);
-    this.scene.add(this.axesHelper);
+    // Shadow-receiving plane for Grid mode (transparent except shadows)
+    this.shadowPlaneMat = new THREE.ShadowMaterial({ opacity: 0.34 });
+    this.shadowPlane = new THREE.Mesh(new THREE.PlaneGeometry(300, 300), this.shadowPlaneMat);
+    this.shadowPlane.rotation.x = -Math.PI / 2;
+    this.shadowPlane.position.y = -0.02;
+    this.shadowPlane.receiveShadow = true;
+    this.scene.add(this.shadowPlane);
+
+    // Procedural grass ground for Grass environment mode
+    this.grassTexture = this._createGrassTexture();
+    this.grassMat = new THREE.MeshLambertMaterial({ map: this.grassTexture });
+    this.grassPlane = new THREE.Mesh(new THREE.PlaneGeometry(500, 500), this.grassMat);
+    this.grassPlane.rotation.x = -Math.PI / 2;
+    this.grassPlane.position.y = -0.025;
+    this.grassPlane.receiveShadow = true;
+    this.grassPlane.visible = false;
+    this.scene.add(this.grassPlane);
+  }
+
+  setGroundMode(mode) {
+    this.groundMode = mode;
+    this.gridHelper.visible = mode === 'grid';
+    this.shadowPlane.visible = mode === 'grid' && this.shadowsEnabled;
+    this.grassPlane.visible = mode === 'grass';
+    if (mode === 'grass') {
+      this.scene.background.setHex(0x8bb8e8);
+    } else {
+      const isLight = document.documentElement.dataset.theme === 'light';
+      this.scene.background.setHex(isLight ? 0xe7edf5 : 0x0b1019);
+    }
+    this.requestRender(2);
+  }
+
+  setShadowsEnabled(enabled) {
+    this.shadowsEnabled = Boolean(enabled);
+    this.renderer.shadowMap.enabled = this.shadowsEnabled;
+    this.sunLight.castShadow = this.shadowsEnabled;
+    this.shadowPlane.visible = this.groundMode === 'grid' && this.shadowsEnabled;
+    for (const b of this.batches) {
+      b.mesh.castShadow = this.shadowsEnabled;
+      b.mesh.receiveShadow = this.shadowsEnabled;
+    }
+    this.renderer.shadowMap.needsUpdate = true;
+    this.requestRender(2);
+  }
+
+  setEdgesEnabled(enabled) {
+    this.edgesEnabled = Boolean(enabled);
+    if (this.edgesEnabled && !this._edgesBuilt && this.batches.length > 0) {
+      this._buildCreaseEdges();
+    }
+    this.edgeGroup.visible = this.edgesEnabled;
+    this.requestRender(2);
+  }
+
+  setWalkSpeedFactor(factor) {
+    this.walkSpeedFactor = Math.max(0.2, Math.min(4.0, Number(factor) || 1.0));
+  }
+
+  _clearCreaseEdges() {
+    for (const eb of this.edgeBatches) {
+      eb.lineSeg.geometry.dispose();
+    }
+    this.edgeGroup.clear();
+    this.edgeBatches = [];
+    this._edgesBuilt = false;
+  }
+
+  _buildCreaseEdges() {
+    this._clearCreaseEdges();
+    for (const b of this.batches) {
+      const eg = new THREE.EdgesGeometry(b.mesh.geometry, 28);
+      const ls = new THREE.LineSegments(eg, this.edgeLineMat);
+      ls.visible = b.mesh.visible;
+      this.edgeGroup.add(ls);
+      this.edgeBatches.push({ discipline: b.discipline, lineSeg: ls });
+    }
+    this._edgesBuilt = true;
+    this.edgeGroup.visible = this.edgesEnabled;
   }
 
   requestRender(dampingFrames = 2) {
@@ -168,6 +288,7 @@ export class SceneManager {
       this._needsRender = true;
     });
     this.controls.addEventListener('start', () => {
+      this._flyAnim = null;
       this._dampingFrames = 60;
     });
     this.controls.addEventListener('end', () => {
@@ -191,7 +312,6 @@ export class SceneManager {
     };
     window.addEventListener('resize', this._onResize);
 
-    // Walk/Fly keyboard tracking
     window.addEventListener('keydown', (e) => {
       if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
       const k = e.key.toLowerCase();
@@ -205,7 +325,10 @@ export class SceneManager {
     });
 
     const dom = this.renderer.domElement;
-    dom.addEventListener('wheel', () => this.requestRender(25), { passive: true });
+    dom.addEventListener('wheel', () => {
+      this._flyAnim = null;
+      this.requestRender(25);
+    }, { passive: true });
     dom.addEventListener('pointerdown', (e) => {
       this._pointerDownPos = { x: e.clientX, y: e.clientY };
       this.requestRender(20);
@@ -218,10 +341,38 @@ export class SceneManager {
 
       const hit = this.pickSurface(e.clientX, e.clientY);
       if (this.callbacks.onSurfaceClick && this.callbacks.onSurfaceClick(hit)) {
-        return; // consumed by active tool (Measure / Review Pin)
+        return;
       }
       this.selectObject(hit ? hit.objectId : null);
     });
+  }
+
+  _extractTriWorldVerts(posArr, floatOffset) {
+    this.modelGroup.updateMatrixWorld(true);
+    const m = this.modelGroup.matrixWorld;
+    return [
+      new THREE.Vector3(posArr[floatOffset], posArr[floatOffset + 1], posArr[floatOffset + 2]).applyMatrix4(m),
+      new THREE.Vector3(posArr[floatOffset + 3], posArr[floatOffset + 4], posArr[floatOffset + 5]).applyMatrix4(m),
+      new THREE.Vector3(posArr[floatOffset + 6], posArr[floatOffset + 7], posArr[floatOffset + 8]).applyMatrix4(m),
+    ];
+  }
+
+  worldToSpPoint(worldPoint) {
+    const p = this.modelGroup.position;
+    return [
+      worldPoint.x - p.x,
+      -(worldPoint.z - p.z),
+      worldPoint.y - p.y,
+    ];
+  }
+
+  spToWorldPoint(spPoint) {
+    const p = this.modelGroup.position;
+    return new THREE.Vector3(
+      spPoint[0] + p.x,
+      spPoint[2] + p.y,
+      -spPoint[1] + p.z
+    );
   }
 
   pickSurface(clientX, clientY) {
@@ -239,7 +390,6 @@ export class SceneManager {
     const visibleBatches = this.pickableMeshes.filter((m) => m.visible);
     const hits = this.raycaster.intersectObjects(visibleBatches, false);
 
-    // Filter out hits clipped away by active section planes
     for (const hit of hits) {
       if (this.clippingPlanes.length > 0) {
         let clipped = false;
@@ -256,24 +406,15 @@ export class SceneManager {
       if (batch && hit.faceIndex !== undefined && hit.faceIndex < batch.faceObjectIds.length) {
         const objectId = batch.faceObjectIds[hit.faceIndex];
         const worldPoint = hit.point.clone();
-        const p = this.modelGroup.position;
-        // Inverse of worldX = spX + p.x, worldY = spZ + p.y, worldZ = -spY + p.z
-        const spPoint = [
-          worldPoint.x - p.x,
-          -(worldPoint.z - p.z),
-          worldPoint.y - p.y,
-        ];
-        return { objectId, worldPoint, spPoint };
+        const spPoint = this.worldToSpPoint(worldPoint);
+        const posArr = batch.mesh.geometry.getAttribute('position').array;
+        const triWorldVerts = this._extractTriWorldVerts(posArr, hit.faceIndex * 9);
+        return { objectId, worldPoint, spPoint, triWorldVerts };
       }
     }
     return null;
   }
 
-  /**
-   * Zero-BVH Two-Level Raycast for ultra-large models (>1.5M triangles):
-   *  1. Coarse pass: ray vs per-object AABB in SmartPlant local space (<2ms for 100k objects)
-   *  2. Fine pass: exact Moller-Trumbore triangle intersection only on hit candidate slices
-   */
   _pickTwoLevel() {
     if (!this.vueData) return null;
     this.modelGroup.updateMatrixWorld(true);
@@ -310,6 +451,8 @@ export class SceneManager {
 
     let bestT = Infinity;
     let bestId = null;
+    let bestPosArr = null;
+    let bestFloatOffset = -1;
     const worldPt = new THREE.Vector3();
     const localPt = new THREE.Vector3();
     const hasClip = this.clippingPlanes.length > 0;
@@ -354,13 +497,16 @@ export class SceneManager {
         }
         bestT = t;
         bestId = cand.id;
+        bestPosArr = posArr;
+        bestFloatOffset = i;
       }
     }
 
     if (bestId === null) return null;
     localPt.set(ox + dx * bestT, oy + dy * bestT, oz + dz * bestT);
     const worldPoint = localPt.clone().applyMatrix4(this.modelGroup.matrixWorld);
-    return { objectId: bestId, worldPoint, spPoint: [localPt.x, localPt.y, localPt.z] };
+    const triWorldVerts = bestPosArr ? this._extractTriWorldVerts(bestPosArr, bestFloatOffset) : null;
+    return { objectId: bestId, worldPoint, spPoint: [localPt.x, localPt.y, localPt.z], triWorldVerts };
   }
 
   projectToScreen(worldPos) {
@@ -377,7 +523,8 @@ export class SceneManager {
 
   _updateWalkMovement() {
     if (this.navMode !== 'walk' || this.pressedKeys.size === 0) return false;
-    const speed = this.pressedKeys.has('shift') ? 0.55 : 0.18;
+    const base = this.pressedKeys.has('shift') ? 0.55 : 0.18;
+    const speed = base * this.walkSpeedFactor;
     const forward = new THREE.Vector3();
     this.camera.getWorldDirection(forward);
     forward.normalize();
@@ -399,8 +546,36 @@ export class SceneManager {
     return false;
   }
 
+  _flyTo(destPos, destTarget, durationMs = 280) {
+    this._flyAnim = {
+      startTime: performance.now(),
+      duration: durationMs,
+      fromPos: this.camera.position.clone(),
+      toPos: destPos.clone(),
+      fromTarget: this.controls.target.clone(),
+      toTarget: destTarget.clone(),
+    };
+    this.requestRender(25);
+  }
+
+  _stepFlyAnim() {
+    if (!this._flyAnim) return false;
+    const a = this._flyAnim;
+    const raw = (performance.now() - a.startTime) / a.duration;
+    const t = Math.min(1, Math.max(0, raw));
+    const ease = 1 - Math.pow(1 - t, 3);
+    this.camera.position.lerpVectors(a.fromPos, a.toPos, ease);
+    this.controls.target.lerpVectors(a.fromTarget, a.toTarget, ease);
+    this.controls.update();
+    if (t >= 1) this._flyAnim = null;
+    return true;
+  }
+
   _loop() {
     requestAnimationFrame(() => this._loop());
+    if (this._stepFlyAnim()) {
+      this._needsRender = true;
+    }
     if (this._updateWalkMovement()) {
       this._needsRender = true;
     }
@@ -420,7 +595,6 @@ export class SceneManager {
     this.navMode = mode;
     this.pressedKeys.clear();
     if (mode === 'walk') {
-      // Bring OrbitControls target close in front of camera so dragging looks around naturally
       const dir = new THREE.Vector3();
       this.camera.getWorldDirection(dir);
       this.controls.target.copy(this.camera.position).addScaledVector(dir, 3.0);
@@ -469,6 +643,8 @@ export class SceneManager {
       lb.lineSeg.material.clippingPlanes = this.clippingPlanes;
       lb.lineSeg.material.needsUpdate = true;
     }
+    this.edgeLineMat.clippingPlanes = this.clippingPlanes;
+    this.edgeLineMat.needsUpdate = true;
     this.highlightMaterial.clippingPlanes = this.clippingPlanes;
     this.highlightMaterial.needsUpdate = true;
     this.clashMatA.clippingPlanes = this.clippingPlanes;
@@ -489,8 +665,10 @@ export class SceneManager {
       lb.lineSeg.material.dispose();
     }
     this._clearOverlays();
+    this._clearCreaseEdges();
     this.modelGroup.clear();
     this.modelGroup.add(this.overlayGroup);
+    this.modelGroup.add(this.edgeGroup);
     this.batches = [];
     this.lineBatches = [];
     this.objectSlices.clear();
@@ -514,8 +692,9 @@ export class SceneManager {
   async loadVueDataAsync(vueData, onProgress = null) {
     this.clearModel();
     this.vueData = vueData;
-    // Switch to zero-BVH two-level AABB picking on huge models (>1.5M triangles) to save 30-50% RAM
-    this.useTwoLevelPicking = (vueData.stats?.totalTriangles || 0) > 1_500_000;
+    const totalTris = vueData.stats?.totalTriangles || 0;
+    this.useTwoLevelPicking = totalTris > 1_500_000;
+    const autoShadows = this.shadowsEnabled && totalTris <= 1_500_000;
 
     const bb = vueData.bbox;
     const cx = (bb[0] + bb[3]) * 0.5;
@@ -524,7 +703,6 @@ export class SceneManager {
     this.modelGroup.position.set(-cx, -minZ, cy);
 
     if (vueData.packedMeshBatches) {
-      // Zero-copy fast path: Worker already packed contiguous Float32 positions + Int8 normals
       const meshList = vueData.packedMeshBatches;
       const lineList = vueData.packedLineBatches || [];
       const totalBuckets = meshList.length + lineList.length;
@@ -533,7 +711,7 @@ export class SceneManager {
       let lastYield = performance.now();
 
       for (const pb of meshList) {
-        const batch = this._createPackedMeshBatch(pb);
+        const batch = this._createPackedMeshBatch(pb, autoShadows);
         batchByKey.set(pb.key, batch);
         doneBuckets++;
         if (doneBuckets === totalBuckets || performance.now() - lastYield > 16) {
@@ -568,7 +746,6 @@ export class SceneManager {
         doneBuckets++;
       }
 
-      // Drop extra top-level array references on vueData once uploaded to Three.js geometries
       vueData.packedMeshBatches = null;
       vueData.packedLineBatches = null;
     } else {
@@ -613,7 +790,7 @@ export class SceneManager {
       let lastYield = performance.now();
 
       for (const bucket of bucketList) {
-        this._createMeshBatch(bucket);
+        this._createMeshBatch(bucket, autoShadows);
         doneBuckets++;
         if (doneBuckets === totalBuckets || performance.now() - lastYield > 16) {
           if (onProgress) {
@@ -634,10 +811,17 @@ export class SceneManager {
       }
     }
 
+    if (this.edgesEnabled && totalTris <= 600_000) {
+      this._buildCreaseEdges();
+    } else {
+      this._edgesBuilt = false;
+      this.edgeGroup.visible = false;
+    }
+
     this._finalizeModel();
   }
 
-  _createPackedMeshBatch(pb) {
+  _createPackedMeshBatch(pb, castShadows) {
     const matInfo = pb.materialInfo;
     const baseColor = new THREE.Color(matInfo.diffuse[0], matInfo.diffuse[1], matInfo.diffuse[2]);
     const material = new THREE.MeshPhongMaterial({
@@ -656,7 +840,7 @@ export class SceneManager {
     geom.setAttribute('normal', new THREE.BufferAttribute(pb.normals, 3, isInt8Norm));
     geom.computeBoundingSphere();
     if (!this.useTwoLevelPicking && geom.computeBoundsTree) {
-      try { geom.computeBoundsTree(); } catch { /* fallback to standard raycast */ }
+      try { geom.computeBoundsTree(); } catch { /* fallback */ }
     }
 
     const batch = {
@@ -671,6 +855,8 @@ export class SceneManager {
     };
 
     const mesh = new THREE.Mesh(geom, material);
+    mesh.castShadow = castShadows;
+    mesh.receiveShadow = castShadows;
     mesh.userData = { batch };
     batch.mesh = mesh;
 
@@ -695,7 +881,7 @@ export class SceneManager {
     this.lineBatches.push({ discipline: lb.discipline, lineSeg });
   }
 
-  _createMeshBatch(bucket) {
+  _createMeshBatch(bucket, castShadows) {
     const positions = new Float32Array(bucket.totalFloats);
     const normals = new Float32Array(bucket.totalFloats);
     const faceObjectIds = new Int32Array(bucket.totalFaces);
@@ -748,10 +934,12 @@ export class SceneManager {
     geom.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
     geom.computeBoundingSphere();
     if (!this.useTwoLevelPicking && geom.computeBoundsTree) {
-      try { geom.computeBoundsTree(); } catch { /* fallback to standard raycast */ }
+      try { geom.computeBoundsTree(); } catch { /* fallback */ }
     }
 
     const mesh = new THREE.Mesh(geom, material);
+    mesh.castShadow = castShadows;
+    mesh.receiveShadow = castShadows;
     mesh.userData = { batch };
     batch.mesh = mesh;
 
@@ -781,6 +969,29 @@ export class SceneManager {
     this.lineBatches.push({ discipline: lb.discipline, lineSeg });
   }
 
+  _fitShadowCamera() {
+    if (this.modelBounds.isEmpty()) return;
+    const center = new THREE.Vector3();
+    const size = new THREE.Vector3();
+    this.modelBounds.getCenter(center);
+    this.modelBounds.getSize(size);
+    const radius = Math.max(size.x, size.y, size.z, 8) * 0.85;
+
+    this.sunLight.position.set(center.x + radius * 1.1, center.y + radius * 1.8, center.z + radius * 0.9);
+    this.sunLight.target.position.copy(center);
+    this.sunLight.target.updateMatrixWorld();
+
+    const cam = this.sunLight.shadow.camera;
+    cam.left = -radius * 1.35;
+    cam.right = radius * 1.35;
+    cam.top = radius * 1.35;
+    cam.bottom = -radius * 1.35;
+    cam.near = Math.max(0.5, radius * 0.1);
+    cam.far = radius * 6;
+    cam.updateProjectionMatrix();
+    this.renderer.shadowMap.needsUpdate = true;
+  }
+
   _finalizeModel() {
     this.drawCallCount = this.batches.length + this.lineBatches.length;
     this.modelGroup.updateMatrixWorld(true);
@@ -789,14 +1000,23 @@ export class SceneManager {
     const size = new THREE.Vector3();
     this.modelBounds.getSize(size);
     const maxHoriz = Math.max(size.x, size.z, 20);
+    const gridExtent = Math.ceil(maxHoriz * 1.8);
+
     this.scene.remove(this.gridHelper);
     this.gridHelper.geometry.dispose();
-    this.gridHelper = new THREE.GridHelper(Math.ceil(maxHoriz * 1.6), 40, 0x334155, 0x1e293b);
-    this.gridHelper.position.y = -0.02;
+    this.gridHelper = new THREE.GridHelper(gridExtent, 40, 0x334155, 0x1e293b);
+    this.gridHelper.position.y = -0.015;
+    this.gridHelper.visible = this.groundMode === 'grid';
     this.scene.add(this.gridHelper);
 
+    const planeScale = Math.max(1, (gridExtent * 3) / 300);
+    this.shadowPlane.scale.set(planeScale, planeScale, 1);
+    this.grassPlane.scale.set(planeScale * 1.4, planeScale * 1.4, 1);
+    this.grassTexture.repeat.set(Math.round(36 * planeScale), Math.round(36 * planeScale));
+
+    this._fitShadowCamera();
     this.applyRenderMode(this.renderMode);
-    this.fitToModel();
+    this.fitToModel(false);
   }
 
   _addOverlayForObject(id, material) {
@@ -838,7 +1058,7 @@ export class SceneManager {
       const b = this._getObjectWorldBox(id);
       if (b) box.union(b);
     }
-    if (!box.isEmpty()) this.fitToBox(box);
+    if (!box.isEmpty()) this.fitToBox(box, true);
     else this.requestRender(2);
   }
 
@@ -861,7 +1081,7 @@ export class SceneManager {
     const bB = this._getObjectWorldBox(idB);
     if (bA) box.union(bA);
     if (bB) box.union(bB);
-    if (!box.isEmpty()) this.fitToBox(box);
+    if (!box.isEmpty()) this.fitToBox(box, true);
     else this.requestRender(2);
   }
 
@@ -920,7 +1140,6 @@ export class SceneManager {
       this.selectObject(null);
     }
     if (visible) {
-      // Ensure owning discipline batches are visible when re-showing objects
       const discs = new Set();
       for (const id of ids) {
         const obj = this.vueData.objects[id];
@@ -928,6 +1147,9 @@ export class SceneManager {
       }
       for (const b of this.batches) {
         if (discs.has(b.discipline)) b.mesh.visible = true;
+      }
+      for (const eb of this.edgeBatches) {
+        if (discs.has(eb.discipline)) eb.lineSeg.visible = true;
       }
     }
     this.requestRender(2);
@@ -942,6 +1164,9 @@ export class SceneManager {
     }
     for (const lb of this.lineBatches) {
       if (lb.discipline === disciplineName) lb.lineSeg.visible = visible;
+    }
+    for (const eb of this.edgeBatches) {
+      if (eb.discipline === disciplineName) eb.lineSeg.visible = visible;
     }
     if (!visible && this.selectedId !== null && this.vueData?.objects[this.selectedId]?.discipline === disciplineName) {
       this.selectObject(null);
@@ -959,6 +1184,7 @@ export class SceneManager {
     }
     for (const b of this.batches) b.mesh.visible = activeDiscs.has(b.discipline);
     for (const lb of this.lineBatches) lb.lineSeg.visible = false;
+    for (const eb of this.edgeBatches) eb.lineSeg.visible = false;
     this.requestRender(2);
   }
 
@@ -982,6 +1208,7 @@ export class SceneManager {
     }
     for (const b of this.batches) b.mesh.visible = true;
     for (const lb of this.lineBatches) lb.lineSeg.visible = true;
+    for (const eb of this.edgeBatches) eb.lineSeg.visible = true;
     this.requestRender(2);
   }
 
@@ -1023,7 +1250,7 @@ export class SceneManager {
     return box;
   }
 
-  fitToBox(box) {
+  fitToBox(box, animate = true) {
     if (!box || box.isEmpty()) return;
     const center = new THREE.Vector3();
     const size = new THREE.Vector3();
@@ -1032,9 +1259,8 @@ export class SceneManager {
     const maxDim = Math.max(size.x, size.y, size.z, 1);
     const fov = (this.perspCamera.fov * Math.PI) / 180;
     const dist = (maxDim / (2 * Math.tan(fov / 2))) * 1.45;
+    const destPos = new THREE.Vector3(center.x + dist * 0.72, center.y + dist * 0.55, center.z + dist * 0.72);
 
-    this.controls.target.copy(center);
-    this.camera.position.set(center.x + dist * 0.72, center.y + dist * 0.55, center.z + dist * 0.72);
     this.perspCamera.near = Math.max(0.02, dist / 2000);
     this.perspCamera.far = Math.max(2000, dist * 20);
     this.perspCamera.updateProjectionMatrix();
@@ -1049,18 +1275,25 @@ export class SceneManager {
       this.orthoCamera.updateProjectionMatrix();
     }
 
-    this.controls.update();
-    this.requestRender(3);
+    if (animate) {
+      this._flyTo(destPos, center, 280);
+    } else {
+      this._flyAnim = null;
+      this.controls.target.copy(center);
+      this.camera.position.copy(destPos);
+      this.controls.update();
+      this.requestRender(3);
+    }
   }
 
-  fitToModel() {
-    this.fitToBox(this.modelBounds);
+  fitToModel(animate = true) {
+    this.fitToBox(this.modelBounds, animate);
   }
 
   fitToSelected() {
     if (this.selectedId === null) return;
     const box = this._getObjectWorldBox(this.selectedId);
-    if (box && !box.isEmpty()) this.fitToBox(box);
+    if (box && !box.isEmpty()) this.fitToBox(box, true);
   }
 
   setStandardView(viewName) {
@@ -1071,24 +1304,23 @@ export class SceneManager {
     this.modelBounds.getSize(size);
     const dist = Math.max(size.x, size.y, size.z, 5) * 1.4;
 
-    this.controls.target.copy(center);
+    const destPos = new THREE.Vector3();
     if (viewName === 'top') {
-      this.camera.position.set(center.x, center.y + dist * 1.3, center.z + 0.01);
+      destPos.set(center.x, center.y + dist * 1.3, center.z + 0.01);
     } else if (viewName === 'bottom') {
-      this.camera.position.set(center.x, center.y - dist * 1.3, center.z + 0.01);
+      destPos.set(center.x, center.y - dist * 1.3, center.z + 0.01);
     } else if (viewName === 'front') {
-      this.camera.position.set(center.x, center.y, center.z + dist * 1.3);
+      destPos.set(center.x, center.y, center.z + dist * 1.3);
     } else if (viewName === 'back') {
-      this.camera.position.set(center.x, center.y, center.z - dist * 1.3);
+      destPos.set(center.x, center.y, center.z - dist * 1.3);
     } else if (viewName === 'right') {
-      this.camera.position.set(center.x + dist * 1.3, center.y, center.z);
+      destPos.set(center.x + dist * 1.3, center.y, center.z);
     } else if (viewName === 'left') {
-      this.camera.position.set(center.x - dist * 1.3, center.y, center.z);
+      destPos.set(center.x - dist * 1.3, center.y, center.z);
     } else {
-      this.camera.position.set(center.x + dist * 0.72, center.y + dist * 0.55, center.z + dist * 0.72);
+      destPos.set(center.x + dist * 0.72, center.y + dist * 0.55, center.z + dist * 0.72);
     }
-    this.controls.update();
-    this.requestRender(3);
+    this._flyTo(destPos, center, 260);
   }
 
   captureSnapshotDataUrl() {
