@@ -24,8 +24,19 @@ let REV_SEGMENTS = 24;
 let TORUS_MAJOR_SEGMENTS = 24;
 let TORUS_MINOR_SEGMENTS = 14;
 
-function configureAdaptiveLod(objectCount) {
-  if (objectCount > 6000) {
+function configureAdaptiveLod(objectCount, fileBytes = 0) {
+  const mb = fileBytes / (1024 * 1024);
+  if (mb > 120 || objectCount > 40000) {
+    CURVE_SEGMENTS = 8;
+    REV_SEGMENTS = 8;
+    TORUS_MAJOR_SEGMENTS = 8;
+    TORUS_MINOR_SEGMENTS = 6;
+  } else if (mb > 40 || objectCount > 15000) {
+    CURVE_SEGMENTS = 10;
+    REV_SEGMENTS = 10;
+    TORUS_MAJOR_SEGMENTS = 10;
+    TORUS_MINOR_SEGMENTS = 7;
+  } else if (objectCount > 6000) {
     CURVE_SEGMENTS = 12;
     REV_SEGMENTS = 12;
     TORUS_MAJOR_SEGMENTS = 12;
@@ -40,6 +51,86 @@ function configureAdaptiveLod(objectCount) {
     REV_SEGMENTS = 24;
     TORUS_MAJOR_SEGMENTS = 24;
     TORUS_MINOR_SEGMENTS = 14;
+  }
+}
+
+class GrowableTypedBuffer {
+  constructor(Ctor, chunkSize = 65536) {
+    this.Ctor = Ctor;
+    this.chunkSize = chunkSize;
+    this.chunks = [];
+    this.cur = null;
+    this.curPos = 0;
+    this.length = 0;
+  }
+  pushArray(arr) {
+    const n = arr.length;
+    if (n === 0) return;
+    let srcOff = 0;
+    while (srcOff < n) {
+      if (!this.cur || this.curPos >= this.cur.length) {
+        const cap = Math.max(this.chunkSize, n - srcOff);
+        this.cur = new this.Ctor(cap);
+        this.chunks.push(this.cur);
+        this.curPos = 0;
+      }
+      const take = Math.min(this.cur.length - this.curPos, n - srcOff);
+      for (let i = 0; i < take; i++) this.cur[this.curPos + i] = arr[srcOff + i];
+      this.curPos += take;
+      srcOff += take;
+      this.length += take;
+    }
+  }
+  pushQuantizedNormals(arr) {
+    const n = arr.length;
+    if (n === 0) return;
+    let srcOff = 0;
+    while (srcOff < n) {
+      if (!this.cur || this.curPos >= this.cur.length) {
+        const cap = Math.max(this.chunkSize, n - srcOff);
+        this.cur = new this.Ctor(cap);
+        this.chunks.push(this.cur);
+        this.curPos = 0;
+      }
+      const take = Math.min(this.cur.length - this.curPos, n - srcOff);
+      for (let i = 0; i < take; i++) {
+        const v = arr[srcOff + i] * 127;
+        this.cur[this.curPos + i] = v > 127 ? 127 : v < -127 ? -127 : (v + (v >= 0 ? 0.5 : -0.5)) | 0;
+      }
+      this.curPos += take;
+      srcOff += take;
+      this.length += take;
+    }
+  }
+  pushFill(val, count) {
+    if (count <= 0) return;
+    let rem = count;
+    while (rem > 0) {
+      if (!this.cur || this.curPos >= this.cur.length) {
+        const cap = Math.max(this.chunkSize, rem);
+        this.cur = new this.Ctor(cap);
+        this.chunks.push(this.cur);
+        this.curPos = 0;
+      }
+      const take = Math.min(this.cur.length - this.curPos, rem);
+      this.cur.fill(val, this.curPos, this.curPos + take);
+      this.curPos += take;
+      rem -= take;
+      this.length += take;
+    }
+  }
+  finish() {
+    const out = new this.Ctor(this.length);
+    let off = 0;
+    for (let i = 0; i < this.chunks.length; i++) {
+      const ch = this.chunks[i];
+      const len = i === this.chunks.length - 1 ? this.curPos : ch.length;
+      out.set(len === ch.length ? ch : ch.subarray(0, len), off);
+      off += len;
+    }
+    this.chunks.length = 0;
+    this.cur = null;
+    return out;
   }
 }
 
@@ -1340,7 +1431,7 @@ function finalizeDiagnostics(diag) {
   delete diag.currentObj;
   const unhandledPrimCount = Object.values(diag.unhandledPrimTypes).reduce((s, x) => s + x.count, 0);
   const unhandledCurveCount = Object.values(diag.unhandledCurveTypes).reduce((s, x) => s + x.count, 0);
-  const silentDropCount = Object.values(diag.silentDropPrims).reduce((s, x) => s + x.count, 0);
+  const silentDropCount = Object.values(diag.silentDropPrims).reduce((s, x) => s + x, 0);
   diag.summary = {
     unhandledPrimCount,
     unhandledCurveCount,
@@ -1397,7 +1488,7 @@ export function parseVueFile(buffer) {
   }
 
   rawObjects.sort((a, b) => a.offset - b.offset);
-  configureAdaptiveLod(rawObjects.length);
+  configureAdaptiveLod(rawObjects.length, bytes.length);
 
   const materialsMap = new Map();
   function getMaterial(matOffset) {
@@ -1547,7 +1638,8 @@ function clamp01(v) {
  * Asynchronous chunked parser for large .vue files with real-time progress callbacks.
  * Keeps the browser UI responsive while parsing tens of thousands of objects.
  */
-export async function parseVueFileAsync(buffer, onProgress = null) {
+export async function parseVueFileAsync(buffer, onProgress = null, options = {}) {
+  const packedBatches = options.packedBatches !== false;
   const bytes = new Uint8Array(buffer);
   const view = new DataView(buffer);
 
@@ -1585,7 +1677,7 @@ export async function parseVueFileAsync(buffer, onProgress = null) {
   }
 
   rawObjects.sort((a, b) => a.offset - b.offset);
-  configureAdaptiveLod(rawObjects.length);
+  configureAdaptiveLod(rawObjects.length, bytes.length);
 
   const materialsMap = new Map();
   function getMaterial(matOffset) {
@@ -1617,6 +1709,8 @@ export async function parseVueFileAsync(buffer, onProgress = null) {
   }
 
   const objects = [];
+  const meshBatchBuilders = packedBatches ? new Map() : null;
+  const lineBatchBuilders = packedBatches ? new Map() : null;
   const diag = createDiagnostics();
   const globalBBox = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
   const primitiveTotals = {};
@@ -1687,23 +1781,81 @@ export async function parseVueFileAsync(buffer, onProgress = null) {
       globalBBox[5] = Math.max(globalBBox[5], bbox[5]);
     }
 
-    const objRecord = {
-      id: i,
-      uid,
-      discipline: discName,
-      disciplineIndex: discIndex,
-      geomType,
-      bbox,
-      material,
-      positions: new Float32Array(outPos),
-      normals: new Float32Array(outNorm),
-      linePositions: new Float32Array(outLines),
-      triangleCount: triCount,
-      lineCount,
-      primStats,
-    };
-    auditObjectGeometry(objRecord, diag);
-    objects.push(objRecord);
+    if (packedBatches) {
+      let batchKey = null;
+      let floatStart = 0;
+      let floatLen = 0;
+
+      if (outPos.length > 0) {
+        batchKey = `${discIndex}_${material.offset}`;
+        let b = meshBatchBuilders.get(batchKey);
+        if (!b) {
+          b = {
+            key: batchKey,
+            discipline: discName,
+            materialInfo: material,
+            pos: new GrowableTypedBuffer(Float32Array, 131072),
+            norm: new GrowableTypedBuffer(Int8Array, 131072),
+            faceIds: new GrowableTypedBuffer(Int32Array, 32768),
+          };
+          meshBatchBuilders.set(batchKey, b);
+        }
+        floatStart = b.pos.length;
+        floatLen = outPos.length;
+        b.pos.pushArray(outPos);
+        b.norm.pushQuantizedNormals(outNorm);
+        b.faceIds.pushFill(i, triCount);
+      }
+
+      if (outLines.length > 0) {
+        let lb = lineBatchBuilders.get(discName);
+        if (!lb) {
+          lb = {
+            discipline: discName,
+            color: material.diffuse,
+            pos: new GrowableTypedBuffer(Float32Array, 16384),
+          };
+          lineBatchBuilders.set(discName, lb);
+        }
+        lb.pos.pushArray(outLines);
+      }
+
+      const objRecord = {
+        id: i,
+        uid,
+        discipline: discName,
+        disciplineIndex: discIndex,
+        geomType,
+        bbox,
+        material,
+        batchKey,
+        floatStart,
+        floatLen,
+        triangleCount: triCount,
+        lineCount,
+        primStats,
+      };
+      auditObjectGeometry({ ...objRecord, positions: outPos, linePositions: outLines }, diag);
+      objects.push(objRecord);
+    } else {
+      const objRecord = {
+        id: i,
+        uid,
+        discipline: discName,
+        disciplineIndex: discIndex,
+        geomType,
+        bbox,
+        material,
+        positions: new Float32Array(outPos),
+        normals: new Float32Array(outNorm),
+        linePositions: new Float32Array(outLines),
+        triangleCount: triCount,
+        lineCount,
+        primStats,
+      };
+      auditObjectGeometry(objRecord, diag);
+      objects.push(objRecord);
+    }
 
     if (i === total - 1 || (i % 32 === 0 && performance.now() - lastYield > 16)) {
       if (onProgress) {
@@ -1719,11 +1871,40 @@ export async function parseVueFileAsync(buffer, onProgress = null) {
     }
   }
 
+  let packedMeshBatches = null;
+  let packedLineBatches = null;
+  if (packedBatches) {
+    packedMeshBatches = [];
+    for (const b of meshBatchBuilders.values()) {
+      packedMeshBatches.push({
+        key: b.key,
+        discipline: b.discipline,
+        materialInfo: b.materialInfo,
+        positions: b.pos.finish(),
+        normals: b.norm.finish(),
+        faceObjectIds: b.faceIds.finish(),
+      });
+    }
+    meshBatchBuilders.clear();
+
+    packedLineBatches = [];
+    for (const lb of lineBatchBuilders.values()) {
+      packedLineBatches.push({
+        discipline: lb.discipline,
+        color: lb.color,
+        positions: lb.pos.finish(),
+      });
+    }
+    lineBatchBuilders.clear();
+  }
+
   return {
     header: { magic, sourceApp, version, fileSize },
     disciplines,
     materials: Array.from(materialsMap.values()),
     objects,
+    packedMeshBatches,
+    packedLineBatches,
     bbox: globalBBox,
     stats: {
       objectCount: objects.length,
@@ -1731,6 +1912,7 @@ export async function parseVueFileAsync(buffer, onProgress = null) {
       totalTriangles,
       totalLineSegments,
       primitiveTotals,
+      lodSegments: CURVE_SEGMENTS,
     },
     diagnostics: finalizeDiagnostics(diag),
   };
