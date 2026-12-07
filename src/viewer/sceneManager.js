@@ -1,11 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
-/**
- * Three.js 3D Scene Manager for SmartPlant Review (.vue) models.
- * Handles Z-up -> Y-up coordinate mapping, material caching, selection,
- * isolation, camera views, and render modes.
- */
 export class SceneManager {
   constructor(container, callbacks = {}) {
     this.container = container;
@@ -150,59 +145,94 @@ export class SceneManager {
     this.modelGroup.position.set(-cx, -minZ, cy);
 
     for (const obj of vueData.objects) {
-      const group = new THREE.Group();
-      group.name = obj.uid || `obj_${obj.id}`;
-      group.userData = { vueObjectId: obj.id, discipline: obj.discipline };
-
-      const meshes = [];
-      const lines = [];
-      const matInfo = obj.material;
-
-      if (obj.positions.length > 0) {
-        const geom = new THREE.BufferGeometry();
-        geom.setAttribute('position', new THREE.BufferAttribute(obj.positions, 3));
-        geom.setAttribute('normal', new THREE.BufferAttribute(obj.normals, 3));
-        geom.computeBoundingSphere();
-
-        const color = new THREE.Color(matInfo.diffuse[0], matInfo.diffuse[1], matInfo.diffuse[2]);
-        const mat = new THREE.MeshStandardMaterial({
-          color,
-          roughness: 0.48,
-          metalness: 0.18,
-          transparent: matInfo.opacity < 0.99,
-          opacity: matInfo.opacity,
-          side: THREE.DoubleSide,
-        });
-
-        const mesh = new THREE.Mesh(geom, mat);
-        mesh.userData = { vueObjectId: obj.id };
-        group.add(mesh);
-        meshes.push(mesh);
-        this.pickableMeshes.push(mesh);
-      }
-
-      if (obj.linePositions.length > 0) {
-        const lGeom = new THREE.BufferGeometry();
-        lGeom.setAttribute('position', new THREE.BufferAttribute(obj.linePositions, 3));
-        const lColor = new THREE.Color(matInfo.diffuse[0], matInfo.diffuse[1], matInfo.diffuse[2]);
-        const lMat = new THREE.LineBasicMaterial({ color: lColor, transparent: true, opacity: 0.7 });
-        const lineSeg = new THREE.LineSegments(lGeom, lMat);
-        lineSeg.userData = { vueObjectId: obj.id };
-        group.add(lineSeg);
-        lines.push(lineSeg);
-      }
-
-      this.modelGroup.add(group);
-      this.objectMap.set(obj.id, {
-        group,
-        meshes,
-        lines,
-        data: obj,
-        baseOpacity: matInfo.opacity,
-        baseColor: new THREE.Color(matInfo.diffuse[0], matInfo.diffuse[1], matInfo.diffuse[2]),
-      });
+      this._addVueObject(obj);
     }
 
+    this._finalizeModel();
+  }
+
+  async loadVueDataAsync(vueData, onProgress = null) {
+    this.clearModel();
+
+    const bb = vueData.bbox;
+    const cx = (bb[0] + bb[3]) * 0.5;
+    const cy = (bb[1] + bb[4]) * 0.5;
+    const minZ = bb[2];
+
+    this.modelGroup.position.set(-cx, -minZ, cy);
+
+    const total = vueData.objects.length;
+    let lastYield = performance.now();
+
+    for (let i = 0; i < total; i++) {
+      this._addVueObject(vueData.objects[i]);
+      if (i === total - 1 || (i % 48 === 0 && performance.now() - lastYield > 16)) {
+        if (onProgress) {
+          onProgress({ current: i + 1, total, percent: total > 0 ? ((i + 1) / total) * 100 : 100 });
+        }
+        await new Promise((r) => setTimeout(r, 0));
+        lastYield = performance.now();
+      }
+    }
+
+    this._finalizeModel();
+  }
+
+  _addVueObject(obj) {
+    const group = new THREE.Group();
+    group.name = obj.uid || `obj_${obj.id}`;
+    group.userData = { vueObjectId: obj.id, discipline: obj.discipline };
+
+    const meshes = [];
+    const lines = [];
+    const matInfo = obj.material;
+
+    if (obj.positions.length > 0) {
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.BufferAttribute(obj.positions, 3));
+      geom.setAttribute('normal', new THREE.BufferAttribute(obj.normals, 3));
+      geom.computeBoundingSphere();
+
+      const color = new THREE.Color(matInfo.diffuse[0], matInfo.diffuse[1], matInfo.diffuse[2]);
+      const mat = new THREE.MeshStandardMaterial({
+        color,
+        roughness: 0.48,
+        metalness: 0.18,
+        transparent: matInfo.opacity < 0.99,
+        opacity: matInfo.opacity,
+        side: THREE.DoubleSide,
+      });
+
+      const mesh = new THREE.Mesh(geom, mat);
+      mesh.userData = { vueObjectId: obj.id };
+      group.add(mesh);
+      meshes.push(mesh);
+      this.pickableMeshes.push(mesh);
+    }
+
+    if (obj.linePositions.length > 0) {
+      const lGeom = new THREE.BufferGeometry();
+      lGeom.setAttribute('position', new THREE.BufferAttribute(obj.linePositions, 3));
+      const lColor = new THREE.Color(matInfo.diffuse[0], matInfo.diffuse[1], matInfo.diffuse[2]);
+      const lMat = new THREE.LineBasicMaterial({ color: lColor, transparent: true, opacity: 0.7 });
+      const lineSeg = new THREE.LineSegments(lGeom, lMat);
+      lineSeg.userData = { vueObjectId: obj.id };
+      group.add(lineSeg);
+      lines.push(lineSeg);
+    }
+
+    this.modelGroup.add(group);
+    this.objectMap.set(obj.id, {
+      group,
+      meshes,
+      lines,
+      data: obj,
+      baseOpacity: matInfo.opacity,
+      baseColor: new THREE.Color(matInfo.diffuse[0], matInfo.diffuse[1], matInfo.diffuse[2]),
+    });
+  }
+
+  _finalizeModel() {
     this.modelGroup.updateMatrixWorld(true);
     this.modelBounds.setFromObject(this.modelGroup);
 

@@ -115,9 +115,6 @@ function readVec3(view, offset) {
   ];
 }
 
-/**
- * Sample any supported curve type into an array of 3D points.
- */
 function sampleCurve(view, base, relOffset, curveType, segments = CURVE_SEGMENTS) {
   const pos = base + relOffset;
   if (pos < 0 || pos >= view.byteLength) return [];
@@ -251,10 +248,6 @@ function chainCurveSegments(segList) {
   return chain;
 }
 
-/**
- * Simple robust 2D ear-clipping triangulation for a planar 3D polygon.
- * Optional `desiredNormalDir` (world space) ensures outward-facing winding & normal.
- */
 function triangulatePlanarPolygon(pts, outPos, outNorm, mat, desiredNormalDir = null) {
   const clean = [];
   for (let i = 0; i < pts.length; i++) {
@@ -432,8 +425,6 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
   }
 
   if (pType === 31) {
-    // Extruded Surface / Solid:
-    // +0x00 extrudeVec (3d), +0x1c flags (bit 0x10000 = solid/capped), +0x20 (curve_rel, curve_type)
     if (dp + 0x28 > view.byteLength) return;
     const extVec = readVec3(view, dp);
     const flags = view.getUint32(dp + 0x1c, true);
@@ -454,7 +445,6 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
       }
     }
 
-    // Generate solid end caps (fixes hollow flanges, nozzles, cylinders, and capped prisms)
     const isClosedProfile = cType === 15 || (pts.length >= 3 && ptDistSq(pts[0], pts[pts.length - 1]) < 1e-4);
     if (isCapped && isClosedProfile && pts.length >= 3) {
       const worldDir = extLen > 1e-9 ? vecNorm(transformDir(extVec, mat)) : null;
@@ -582,7 +572,6 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
   }
 
   if (pType === 30) {
-    // Torus: +0x00 center(3d), +0x18 axis/normal(3d), +0x30 in-plane refDir(3d), +0x48 majorR(1d), +0x50 minorR(1d)
     if (dp + 0x58 > view.byteLength) return;
     const center = readVec3(view, dp);
     const normal = vecNorm(readVec3(view, dp + 24));
@@ -678,9 +667,6 @@ function parse230Block(view, base, blkPos, objEnd, outPos, outNorm, outLines, pr
   }
 }
 
-/**
- * Parse a SmartPlant Review .vue binary ArrayBuffer.
- */
 export function parseVueFile(buffer) {
   const bytes = new Uint8Array(buffer);
   const view = new DataView(buffer);
@@ -829,12 +815,7 @@ export function parseVueFile(buffer) {
   }
 
   return {
-    header: {
-      magic,
-      sourceApp,
-      version,
-      fileSize,
-    },
+    header: { magic, sourceApp, version, fileSize },
     disciplines,
     materials: Array.from(materialsMap.values()),
     objects,
@@ -851,4 +832,182 @@ export function parseVueFile(buffer) {
 
 function clamp01(v) {
   return Math.max(0, Math.min(1, v));
+}
+
+export async function parseVueFileAsync(buffer, onProgress = null) {
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+
+  const magic = readCString(bytes, 0x0000, 64);
+  if (!magic.startsWith('SmartPlant Review')) {
+    throw new Error(`Unsupported file signature: "${magic}". Expected "SmartPlant Review".`);
+  }
+
+  const sourceApp = readCString(bytes, 0x0040, 64);
+  const version = readCString(bytes, 0x0080, 64);
+  const fileSize = view.getUint32(0x0510, true);
+
+  const discNamesPtrTable = view.getUint32(0x0558, true);
+  const discObjPtrTable = view.getUint32(0x0564, true);
+  const discCountTable = view.getUint32(0x0570, true);
+  const numDisciplines = view.getUint32(0x05bc, true);
+
+  const disciplines = [];
+  const rawObjects = [];
+
+  for (let d = 0; d < numDisciplines; d++) {
+    const namePtr = view.getUint32(discNamesPtrTable + d * 4, true);
+    const firstObjPtr = view.getUint32(discObjPtrTable + d * 4, true);
+    const expectedCount = view.getUint32(discCountTable + d * 4, true);
+    const name = readCString(bytes, namePtr, 128) || `Discipline_${d}`;
+    disciplines.push({ index: d, name, expectedCount, objectCount: 0 });
+
+    let p = firstObjPtr;
+    let guard = 0;
+    while (p > 0 && p < bytes.length && guard++ < 500000) {
+      rawObjects.push({ discIndex: d, discName: name, offset: p });
+      disciplines[d].objectCount++;
+      p = view.getUint32(p + 0x50, true);
+    }
+  }
+
+  rawObjects.sort((a, b) => a.offset - b.offset);
+
+  const materialsMap = new Map();
+  function getMaterial(matOffset) {
+    if (materialsMap.has(matOffset)) return materialsMap.get(matOffset);
+    let mat = {
+      offset: matOffset,
+      ambient: [0.3, 0.3, 0.35],
+      diffuse: [0.65, 0.72, 0.8],
+      specular: [0.3, 0.3, 0.3],
+      opacity: 1.0,
+    };
+    if (matOffset > 0 && matOffset + 0x58 <= bytes.length) {
+      const f = [];
+      for (let i = 0; i < 10; i++) {
+        f.push(view.getFloat32(matOffset + 0x30 + i * 4, true));
+      }
+      if (f.every((v) => Number.isFinite(v) && v >= -0.01 && v <= 1.01)) {
+        mat = {
+          offset: matOffset,
+          ambient: [clamp01(f[0]), clamp01(f[1]), clamp01(f[2])],
+          diffuse: [clamp01(f[3]), clamp01(f[4]), clamp01(f[5])],
+          specular: [clamp01(f[6]), clamp01(f[7]), clamp01(f[8])],
+          opacity: clamp01(f[9] > 0.02 ? f[9] : 1.0),
+        };
+      }
+    }
+    materialsMap.set(matOffset, mat);
+    return mat;
+  }
+
+  const objects = [];
+  const globalBBox = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+  const primitiveTotals = {};
+  let totalTriangles = 0;
+  let totalLineSegments = 0;
+  const total = rawObjects.length;
+  let lastYield = performance.now();
+
+  for (let i = 0; i < total; i++) {
+    const { discIndex, discName, offset: p } = rawObjects[i];
+    const objEnd = i + 1 < total ? rawObjects[i + 1].offset : bytes.length;
+
+    const bbox = [
+      view.getFloat64(p + 0x08, true),
+      view.getFloat64(p + 0x10, true),
+      view.getFloat64(p + 0x18, true),
+      view.getFloat64(p + 0x20, true),
+      view.getFloat64(p + 0x28, true),
+      view.getFloat64(p + 0x30, true),
+    ];
+
+    const matOffset = view.getUint32(p + 0x3c, true);
+    const geomType = view.getUint32(p + 0x68, true);
+    const p70 = view.getUint32(p + 0x70, true);
+    const uidOffset = view.getUint32(p + 0x8c, true);
+    const uid = readCString(bytes, uidOffset, 256);
+    const material = getMaterial(matOffset);
+
+    const outPos = [];
+    const outNorm = [];
+    const outLines = [];
+    const primStats = {};
+    const base = p + 0x70;
+
+    if (geomType === 230) {
+      parse230Block(view, base, p70, objEnd, outPos, outNorm, outLines, primStats);
+    } else if (geomType === 231) {
+      if (p70 + 16 <= objEnd) {
+        const first230Rel = view.getUint32(p70, true);
+        parse230Block(view, base, base + first230Rel, objEnd, outPos, outNorm, outLines, primStats);
+      }
+    } else {
+      primStats[geomType] = 1;
+      tessellatePrimitive(view, base, p70, geomType, null, outPos, outNorm, outLines);
+    }
+
+    for (const [k, v] of Object.entries(primStats)) {
+      primitiveTotals[k] = (primitiveTotals[k] || 0) + v;
+    }
+
+    const triCount = outPos.length / 9;
+    const lineCount = outLines.length / 6;
+    totalTriangles += triCount;
+    totalLineSegments += lineCount;
+
+    if (bbox.every(Number.isFinite)) {
+      globalBBox[0] = Math.min(globalBBox[0], bbox[0]);
+      globalBBox[1] = Math.min(globalBBox[1], bbox[1]);
+      globalBBox[2] = Math.min(globalBBox[2], bbox[2]);
+      globalBBox[3] = Math.max(globalBBox[3], bbox[3]);
+      globalBBox[4] = Math.max(globalBBox[4], bbox[4]);
+      globalBBox[5] = Math.max(globalBBox[5], bbox[5]);
+    }
+
+    objects.push({
+      id: i,
+      uid,
+      discipline: discName,
+      disciplineIndex: discIndex,
+      geomType,
+      bbox,
+      material,
+      positions: new Float32Array(outPos),
+      normals: new Float32Array(outNorm),
+      linePositions: new Float32Array(outLines),
+      triangleCount: triCount,
+      lineCount,
+      primStats,
+    });
+
+    if (i === total - 1 || (i % 32 === 0 && performance.now() - lastYield > 16)) {
+      if (onProgress) {
+        onProgress({
+          current: i + 1,
+          total,
+          percent: total > 0 ? ((i + 1) / total) * 100 : 100,
+          triangles: totalTriangles,
+        });
+      }
+      await new Promise((r) => setTimeout(r, 0));
+      lastYield = performance.now();
+    }
+  }
+
+  return {
+    header: { magic, sourceApp, version, fileSize },
+    disciplines,
+    materials: Array.from(materialsMap.values()),
+    objects,
+    bbox: globalBBox,
+    stats: {
+      objectCount: objects.length,
+      materialCount: materialsMap.size,
+      totalTriangles,
+      totalLineSegments,
+      primitiveTotals,
+    },
+  };
 }

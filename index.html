@@ -70,6 +70,19 @@
           <button class="btn primary lg" onclick="document.getElementById('fileInput').click()">选择本地文件</button>
         </div>
       </div>
+
+      <div id="loadingOverlay" class="loading-overlay hidden" role="status" aria-live="polite">
+        <div class="loading-card">
+          <div class="loading-head">
+            <span id="loadingTitle" class="loading-title">正在加载模型...</span>
+            <span id="loadingPercent" class="loading-percent">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="progressBar" class="progress-bar" style="width: 0%"></div>
+          </div>
+          <div id="loadingDetail" class="loading-detail">准备读取本地文件...</div>
+        </div>
+      </div>
     </section>
 
     <aside class="panel right-panel">

@@ -1,4 +1,4 @@
-import { parseVueFile } from './parser/vueParser.js';
+import { parseVueFileAsync } from './parser/vueParser.js';
 import { parseSmartPlantXml } from './parser/xmlParser.js';
 import { SceneManager } from './viewer/sceneManager.js';
 
@@ -14,6 +14,11 @@ const state = {
 const el = {
   viewport: document.getElementById('viewport'),
   dropOverlay: document.getElementById('dropOverlay'),
+  loadingOverlay: document.getElementById('loadingOverlay'),
+  loadingTitle: document.getElementById('loadingTitle'),
+  loadingPercent: document.getElementById('loadingPercent'),
+  progressBar: document.getElementById('progressBar'),
+  loadingDetail: document.getElementById('loadingDetail'),
   fileInput: document.getElementById('fileInput'),
   btnOpen: document.getElementById('btnOpen'),
   btnFitAll: document.getElementById('btnFitAll'),
@@ -44,38 +49,142 @@ function setStatus(left, right) {
   if (right !== undefined) el.statusRight.textContent = right;
 }
 
+function formatMB(bytes) {
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function showLoading(title, percent, detail) {
+  el.loadingOverlay.classList.remove('hidden');
+  updateLoading(title, percent, detail);
+}
+
+function updateLoading(title, percent, detail) {
+  const pct = Math.max(0, Math.min(100, Math.round(percent)));
+  if (title !== undefined) el.loadingTitle.textContent = title;
+  el.loadingPercent.textContent = `${pct}%`;
+  el.progressBar.style.width = `${pct}%`;
+  if (detail !== undefined) el.loadingDetail.textContent = detail;
+}
+
+function hideLoading() {
+  el.loadingOverlay.classList.add('hidden');
+}
+
+function readFileWithProgress(file, mode, onProgress) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onprogress = (ev) => {
+      if (onProgress) {
+        const total = ev.lengthComputable ? ev.total : file.size || 1;
+        const loaded = ev.loaded;
+        onProgress(loaded, total, Math.min(100, (loaded / total) * 100));
+      }
+    };
+    reader.onerror = () => reject(reader.error || new Error(`读取文件失败: ${file.name}`));
+    reader.onload = () => {
+      if (onProgress) onProgress(file.size, file.size || 1, 100);
+      resolve(reader.result);
+    };
+    if (mode === 'text') {
+      reader.readAsText(file, 'utf-8');
+    } else {
+      reader.readAsArrayBuffer(file);
+    }
+  });
+}
+
 async function handleFiles(fileList) {
   const files = Array.from(fileList || []);
   if (files.length === 0) return;
 
   const vueFile = files.find((f) => f.name.toLowerCase().endsWith('.vue'));
   const xmlFile = files.find((f) => f.name.toLowerCase().endsWith('.xml'));
+  if (!vueFile && !xmlFile) {
+    setStatus('请选择 .vue 或 .xml 格式文件');
+    return;
+  }
+
+  el.dropOverlay.classList.add('hidden');
+  const tStart = performance.now();
 
   try {
+    const hasBoth = Boolean(vueFile && xmlFile);
+
     if (xmlFile) {
-      setStatus(`正在解析 ${xmlFile.name}...`);
-      const xmlText = await xmlFile.text();
+      const readStart = 0;
+      const readSpan = hasBoth ? 12 : 65;
+      showLoading(`读取属性文件 ${xmlFile.name}`, readStart, `0.00 MB / ${formatMB(xmlFile.size)}`);
+      setStatus(`正在读取 ${xmlFile.name}...`);
+
+      const xmlText = await readFileWithProgress(xmlFile, 'text', (loaded, total, pct) => {
+        const overall = readStart + (pct / 100) * readSpan;
+        updateLoading(
+          `读取属性文件 ${xmlFile.name}`,
+          overall,
+          `${formatMB(loaded)} / ${formatMB(total)}`
+        );
+      });
+
+      const parsePct = hasBoth ? 16 : 80;
+      updateLoading(`解析 XML 层级与属性`, parsePct, `正在构建工厂层级树 (${xmlFile.name})...`);
+      await new Promise((r) => setTimeout(r, 0));
       state.xmlData = parseSmartPlantXml(xmlText);
+      updateLoading(
+        `XML 解析完成`,
+        hasBoth ? 20 : 100,
+        `已解析 ${state.xmlData.stats.totalObjects} 个对象，${state.xmlData.stats.totalRelations} 条关联关系`
+      );
     }
 
     if (vueFile) {
-      setStatus(`正在解析 ${vueFile.name} (${(vueFile.size / 1024 / 1024).toFixed(2)} MB)...`);
-      const t0 = performance.now();
-      const buffer = await vueFile.arrayBuffer();
-      state.vueData = parseVueFile(buffer);
+      const readBase = hasBoth ? 20 : 0;
+      const readSpan = hasBoth ? 20 : 30;
+      const parseBase = readBase + readSpan;
+      const parseSpan = hasBoth ? 35 : 40;
+      const buildBase = parseBase + parseSpan;
+      const buildSpan = 100 - buildBase;
+
+      showLoading(`读取模型文件 ${vueFile.name}`, readBase, `0.00 MB / ${formatMB(vueFile.size)}`);
+      setStatus(`正在读取 ${vueFile.name} (${formatMB(vueFile.size)})...`);
+
+      const buffer = await readFileWithProgress(vueFile, 'arrayBuffer', (loaded, total, pct) => {
+        updateLoading(
+          `读取模型文件 ${vueFile.name}`,
+          readBase + (pct / 100) * readSpan,
+          `${formatMB(loaded)} / ${formatMB(total)}`
+        );
+      });
+
+      updateLoading(`解析 .vue 几何数据`, parseBase, `正在解析文件头与专业分组...`);
+      state.vueData = await parseVueFileAsync(buffer, ({ current, total, percent, triangles }) => {
+        updateLoading(
+          `解析 .vue 几何与三角化`,
+          parseBase + (percent / 100) * parseSpan,
+          `对象 ${current} / ${total} · 已生成 ${triangles.toLocaleString()} 三角面`
+        );
+      });
+
       state.vueByUid.clear();
       for (const obj of state.vueData.objects) {
         state.vueByUid.set(obj.uid, obj);
         state.vueByUid.set(obj.uid.toLowerCase(), obj);
       }
 
-      viewer.loadVueData(state.vueData);
-      el.dropOverlay.classList.add('hidden');
-      const elapsed = (performance.now() - t0).toFixed(0);
+      updateLoading(`构建 Three.js 三维场景`, buildBase, `正在生成网格与材质...`);
+      await viewer.loadVueDataAsync(state.vueData, ({ current, total, percent }) => {
+        updateLoading(
+          `构建 Three.js 三维场景`,
+          buildBase + (percent / 100) * buildSpan,
+          `上传网格 ${current} / ${total}`
+        );
+      });
+
+      updateLoading(`加载完成`, 100, `准备渲染视图...`);
+      const elapsed = (performance.now() - tStart).toFixed(0);
       const s = state.vueData.stats;
       const xmlMatched = countXmlMatches();
       setStatus(
-        `已加载 ${vueFile.name} (${state.vueData.header.sourceApp} ${state.vueData.header.version}) · 解析耗时 ${elapsed} ms`,
+        `已加载 ${vueFile.name} (${state.vueData.header.sourceApp} ${state.vueData.header.version}) · 总耗时 ${elapsed} ms`,
         `对象: ${s.objectCount} | 三角面: ${s.totalTriangles.toLocaleString()} | 材质: ${s.materialCount}${state.xmlData ? ` | XML匹配: ${xmlMatched}` : ''}`
       );
     } else if (xmlFile && state.vueData) {
@@ -89,8 +198,11 @@ async function handleFiles(fileList) {
 
     renderTree();
     renderInspector(state.selectedId);
+    setTimeout(hideLoading, 180);
   } catch (err) {
     console.error(err);
+    hideLoading();
+    if (!state.vueData) el.dropOverlay.classList.remove('hidden');
     setStatus(`解析失败: ${err.message}`);
   }
 }
