@@ -10,13 +10,13 @@ const state = {
   vueData: null,
   xmlData: null,
   vueByUid: new Map(),
-  leftTab: 'disciplines',
-  rightTab: 'inspector',
+  leftTab: 'disciplines', // 'disciplines' | 'xml' | 'sets'
+  rightTab: 'inspector',  // 'inspector' | 'section' | 'measure' | 'clash' | 'viewpoints'
   searchQuery: '',
   selectedId: null,
   discColorOverride: false,
   clashes: [],
-  selectionSets: [],
+  selectionSets: [], // { id, name, ids: number[] }
 };
 
 const el = {
@@ -56,6 +56,7 @@ const el = {
   rightTabBtns: document.querySelectorAll('[data-right-tab]'),
   rightTabPanes: document.querySelectorAll('.right-tab-pane'),
   viewButtons: document.querySelectorAll('[data-view]'),
+  // Section controls
   secEnable: document.getElementById('secEnable'),
   secShowBox: document.getElementById('secShowBox'),
   secReset: document.getElementById('secReset'),
@@ -68,10 +69,12 @@ const el = {
   secXVal: document.getElementById('secXVal'),
   secYVal: document.getElementById('secYVal'),
   secZVal: document.getElementById('secZVal'),
+  // Measure controls
   mBtnDist: document.getElementById('mBtnDist'),
   mBtnCoord: document.getElementById('mBtnCoord'),
   mBtnClear: document.getElementById('mBtnClear'),
   measureList: document.getElementById('measureList'),
+  // Clash controls
   clashDiscA: document.getElementById('clashDiscA'),
   clashDiscB: document.getElementById('clashDiscB'),
   clashMode: document.getElementById('clashMode'),
@@ -81,6 +84,7 @@ const el = {
   btnExportClash: document.getElementById('btnExportClash'),
   clashSummary: document.getElementById('clashSummary'),
   clashList: document.getElementById('clashList'),
+  // Viewpoints controls
   vpTitle: document.getElementById('vpTitle'),
   vpNote: document.getElementById('vpNote'),
   btnSaveVp: document.getElementById('btnSaveVp'),
@@ -124,7 +128,7 @@ const viewer = new SceneManager(el.viewport, {
   },
 });
 
-sectionMgr = new SectionManager(viewer);
+sectionMgr = new SectionManager(viewer, syncSectionSliders);
 measureMgr = new MeasureManager(viewer, el.labelLayer, renderMeasureList);
 vpMgr = new ViewpointManager(viewer, sectionMgr, el.labelLayer, renderViewpointList);
 
@@ -161,8 +165,11 @@ function switchRightTab(tab) {
 }
 
 function setActiveTool(tool) {
+  // tool: 'none' | 'distance' | 'coords' | 'pin'
   measureMgr.setMode(tool === 'distance' || tool === 'coords' ? tool : 'none');
   vpMgr.setPinMode(tool === 'pin');
+  viewer.renderer.domElement.style.cursor =
+    tool === 'distance' || tool === 'coords' ? 'crosshair' : tool === 'pin' ? 'copy' : '';
 
   el.btnToolMeasure.classList.toggle('active', tool === 'distance');
   el.btnToolCoords.classList.toggle('active', tool === 'coords');
@@ -252,6 +259,7 @@ async function handleFiles(fileList) {
         updateLoading(`构建合批三维场景`, buildBase + (percent / 100) * buildSpan, `合并渲染批次 ${current} / ${total}`);
       });
 
+      // Initialize Section Box & Clash dropdowns for new model
       sectionMgr.initFromModelBBox(state.vueData.bbox);
       syncSectionSliders();
       populateClashDisciplines();
@@ -310,6 +318,7 @@ function getDisplayName(vueObj) {
   return vueObj.uid || `Object #${vueObj.id}`;
 }
 
+/* ================= Section Box UI ================= */
 function syncSectionSliders() {
   const b = sectionMgr.bounds;
   const c = sectionMgr.current;
@@ -329,6 +338,7 @@ function syncSectionSliders() {
   el.btnToolSection.classList.toggle('active', sectionMgr.enabled);
 }
 
+/* ================= Clash Detective UI ================= */
 function populateClashDisciplines() {
   if (!state.vueData) return;
   const opts = ['<option value="__ALL__">全部专业</option>'];
@@ -338,6 +348,7 @@ function populateClashDisciplines() {
   }
   el.clashDiscA.innerHTML = opts.join('');
   el.clashDiscB.innerHTML = opts.join('');
+  // Default to Piping vs Structure if present
   const names = state.vueData.disciplines.map((d) => d.name);
   if (names.includes('Piping')) el.clashDiscA.value = 'Piping';
   if (names.includes('Structure')) el.clashDiscB.value = 'Structure';
@@ -373,6 +384,7 @@ function renderClashList() {
   }
 }
 
+/* ================= Measure List UI ================= */
 function renderMeasureList(list) {
   if (!list || list.length === 0) {
     el.measureList.innerHTML = '<div class="empty-hint">暂无测量记录</div>';
@@ -397,6 +409,7 @@ function renderMeasureList(list) {
   }
 }
 
+/* ================= Viewpoints & Pins UI ================= */
 function renderViewpointList(list) {
   if (!list || list.length === 0) {
     el.vpList.innerHTML = '<div class="empty-hint">暂无保存的视点或审查批注</div>';
@@ -434,6 +447,7 @@ function renderViewpointList(list) {
   }
 }
 
+/* ================= Left Panel (Disciplines / XML / Find & Sets) ================= */
 function renderLeftPanel() {
   el.treeContent.innerHTML = '';
   el.leftSearchWrap.classList.toggle('hidden', state.leftTab === 'sets');
@@ -794,6 +808,7 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+/* ================= Event Wiring ================= */
 el.btnOpen.addEventListener('click', () => el.fileInput.click());
 el.fileInput.addEventListener('change', (e) => {
   handleFiles(e.target.files);
@@ -803,13 +818,20 @@ el.fileInput.addEventListener('change', (e) => {
 el.navMode.addEventListener('change', (e) => {
   viewer.setNavMode(e.target.value);
   el.walkHint.classList.toggle('hidden', e.target.value !== 'walk');
+  e.target.blur();
 });
-el.projMode.addEventListener('change', (e) => viewer.setProjection(e.target.value));
+el.projMode.addEventListener('change', (e) => {
+  viewer.setProjection(e.target.value);
+  e.target.blur();
+});
 el.btnFitAll.addEventListener('click', () => viewer.fitToModel());
 el.btnFitSel.addEventListener('click', () => viewer.fitToSelected());
 el.viewButtons.forEach((b) => b.addEventListener('click', () => viewer.setStandardView(b.dataset.view)));
 
-el.renderMode.addEventListener('change', (e) => viewer.applyRenderMode(e.target.value));
+el.renderMode.addEventListener('change', (e) => {
+  viewer.applyRenderMode(e.target.value);
+  e.target.blur();
+});
 el.btnDiscColor.addEventListener('click', () => {
   state.discColorOverride = !state.discColorOverride;
   el.btnDiscColor.classList.toggle('active', state.discColorOverride);
@@ -824,6 +846,7 @@ el.btnShowAll.addEventListener('click', () => {
   el.treeContent.querySelectorAll('input[type="checkbox"]').forEach((c) => (c.checked = true));
 });
 
+// Quick toolbar review tools
 el.btnToolSection.addEventListener('click', () => {
   switchRightTab('section');
   sectionMgr.setEnabled(!sectionMgr.enabled);
@@ -849,6 +872,7 @@ el.btnSnapshot.addEventListener('click', () => {
   a.click();
 });
 
+// Section sliders
 el.secEnable.addEventListener('change', () => {
   sectionMgr.setEnabled(el.secEnable.checked);
   el.btnToolSection.classList.toggle('active', sectionMgr.enabled);
@@ -860,6 +884,11 @@ el.secReset.addEventListener('click', () => {
 });
 const bindSecAxis = (axis, minEl, maxEl, valEl) => {
   const onSlide = () => {
+    if (!sectionMgr.enabled) {
+      sectionMgr.setEnabled(true);
+      el.secEnable.checked = true;
+      el.btnToolSection.classList.add('active');
+    }
     const lo = parseFloat(minEl.value);
     const hi = parseFloat(maxEl.value);
     sectionMgr.setRange(axis, Math.min(lo, hi), Math.max(lo, hi));
@@ -872,10 +901,12 @@ bindSecAxis('x', el.secXMin, el.secXMax, el.secXVal);
 bindSecAxis('y', el.secYMin, el.secYMax, el.secYVal);
 bindSecAxis('z', el.secZMin, el.secZMax, el.secZVal);
 
+// Measure tab buttons
 el.mBtnDist.addEventListener('click', () => setActiveTool(measureMgr.mode === 'distance' ? 'none' : 'distance'));
 el.mBtnCoord.addEventListener('click', () => setActiveTool(measureMgr.mode === 'coords' ? 'none' : 'coords'));
 el.mBtnClear.addEventListener('click', () => measureMgr.clearAll());
 
+// Clash tab buttons
 el.btnRunClash.addEventListener('click', () => {
   if (!state.vueData) return;
   state.clashes = runClashDetection(state.vueData, {
@@ -893,6 +924,7 @@ el.btnExportClash.addEventListener('click', () => {
   downloadFile(`ViewVue_Clashes_${Date.now()}.csv`, exportClashesToCsv(state.clashes), 'text/csv;charset=utf-8');
 });
 
+// Viewpoint tab buttons
 el.btnSaveVp.addEventListener('click', () => {
   const title = el.vpTitle.value.trim() || `视点 #${vpMgr.viewpoints.length + 1}`;
   vpMgr.saveCurrentViewpoint(title, el.vpNote.value.trim(), null);
@@ -916,6 +948,7 @@ el.importJsonInput.addEventListener('change', async (e) => {
   e.target.value = '';
 });
 
+// Tabs & Search
 el.leftTabBtns.forEach((b) =>
   b.addEventListener('click', () => {
     el.leftTabBtns.forEach((x) => x.classList.remove('active'));
@@ -932,6 +965,7 @@ el.searchInput.addEventListener('input', (e) => {
   renderLeftPanel();
 });
 
+// Keyboard shortcuts (Navisworks-style)
 window.addEventListener('keydown', (e) => {
   if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
   if (e.key === 'Escape') {
@@ -947,6 +981,7 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
+// Drag & Drop
 window.addEventListener('dragover', (e) => {
   e.preventDefault();
   el.dropOverlay.classList.remove('hidden');

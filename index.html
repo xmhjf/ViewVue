@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ViewVue — SmartPlant 3D (.vue / .xml) Navisworks-Style Web Review</title>
-  <link rel="stylesheet" href="./styles.css" />
+  <link rel="stylesheet" href="./styles.css?v=20261207" />
   <script type="importmap">
     {
       "imports": {
@@ -68,6 +68,7 @@
   </header>
 
   <main class="workspace">
+    <!-- Left Docking Panel -->
     <aside class="panel left-panel">
       <div class="panel-tabs cols-3">
         <button class="tab-btn active" data-left-tab="disciplines">专业分组</button>
@@ -82,6 +83,7 @@
       </div>
     </aside>
 
+    <!-- Central 3D Viewport -->
     <section class="viewport-wrap">
       <div id="viewport" class="viewport"></div>
       <div id="labelLayer" class="label-layer"></div>
@@ -110,6 +112,7 @@
       </div>
     </section>
 
+    <!-- Right Review Workbench Panel -->
     <aside class="panel right-panel">
       <div class="panel-tabs cols-5">
         <button class="tab-btn active" data-right-tab="inspector">属性</button>
@@ -119,10 +122,12 @@
         <button class="tab-btn" data-right-tab="viewpoints">视点</button>
       </div>
 
+      <!-- 1. Inspector Tab -->
       <div id="tab-inspector" class="panel-body right-tab-pane">
         <div class="empty-hint">点击三维视图中的构件以查看几何与工程属性</div>
       </div>
 
+      <!-- 2. Sectioning Tab -->
       <div id="tab-section" class="panel-body right-tab-pane hidden">
         <div class="tool-section">
           <div class="tool-row">
@@ -130,8 +135,9 @@
             <button id="secReset" class="btn sm">重置范围</button>
           </div>
           <div class="tool-row">
-            <label class="check-label"><input id="secShowBox" type="checkbox" checked /> 显示剖切线框</label>
+            <label class="check-label"><input id="secShowBox" type="checkbox" checked /> 显示剖切线框与 6 面拖拽手柄</label>
           </div>
+          <div class="hint-text">支持直接在三维视图中按住红(X)/绿(Y)/蓝(Z)箭头手柄推拉 6 个剖切面，或用下方滑块微调。</div>
         </div>
         <div class="tool-section">
           <div class="slider-group">
@@ -152,6 +158,7 @@
         </div>
       </div>
 
+      <!-- 3. Measure Tab -->
       <div id="tab-measure" class="panel-body right-tab-pane hidden">
         <div class="tool-section">
           <div class="btn-row">
@@ -166,6 +173,7 @@
         </div>
       </div>
 
+      <!-- 4. Clash Detective Tab -->
       <div id="tab-clash" class="panel-body right-tab-pane hidden">
         <div class="tool-section">
           <div class="field-row">
@@ -201,6 +209,7 @@
         </div>
       </div>
 
+      <!-- 5. Viewpoints & Review Pins Tab -->
       <div id="tab-viewpoints" class="panel-body right-tab-pane hidden">
         <div class="tool-section">
           <input id="vpTitle" type="text" class="input full" placeholder="视点/批注标题（可选）" />
@@ -226,6 +235,6 @@
     <span id="statusRight">左键旋转 · 右键平移 · 滚轮缩放 · F 全图 · I 孤立 · H 隐藏 · Esc 取消</span>
   </footer>
 
-  <script type="module" src="./src/app.js"></script>
+  <script type="module" src="./src/app.js?v=20261207"></script>
 </body>
 </html>
