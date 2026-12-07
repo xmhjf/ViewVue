@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ViewVue — SmartPlant 3D (.vue / .xml) Web 3D Viewer</title>
+  <link rel="stylesheet" href="./styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo-dot"></span>
+      <strong>ViewVue</strong>
+      <span class="subtitle">SmartPlant 3D (.vue / .xml) Web Viewer</span>
+    </div>
+
+    <div class="toolbar">
+      <input id="fileInput" type="file" accept=".vue,.xml" multiple hidden />
+      <button id="btnOpen" class="btn primary">打开 .vue / .xml</button>
+      <span class="divider"></span>
+      <button id="btnFitAll" class="btn" title="居中显示全部模型">适应全图</button>
+      <button id="btnFitSel" class="btn" title="缩放至选中构件">定位选中</button>
+      <span class="divider"></span>
+      <button class="btn" data-view="iso">等轴测</button>
+      <button class="btn" data-view="top">顶视</button>
+      <button class="btn" data-view="front">前视</button>
+      <button class="btn" data-view="right">右视</button>
+      <span class="divider"></span>
+      <select id="renderMode" class="select" title="着色模式">
+        <option value="shaded">实体着色</option>
+        <option value="wireframe">线框模式</option>
+        <option value="xray">半透明 X-Ray</option>
+      </select>
+      <span class="divider"></span>
+      <button id="btnIsolate" class="btn">孤立选中</button>
+      <button id="btnHide" class="btn">隐藏选中</button>
+      <button id="btnShowAll" class="btn">全部显示</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <aside class="panel left-panel">
+      <div class="panel-tabs">
+        <button class="tab-btn active" data-tab="disciplines">专业分组 (VUE)</button>
+        <button class="tab-btn" data-tab="xml">工厂层级 (XML)</button>
+      </div>
+      <div class="search-box">
+        <input id="searchInput" type="text" placeholder="搜索构件名称、类型或 UID..." />
+      </div>
+      <div id="treeContent" class="panel-body">
+        <div class="empty-hint">请加载 .vue（及可选 .xml）文件</div>
+      </div>
+    </aside>
+
+    <section class="viewport-wrap">
+      <div id="viewport" class="viewport"></div>
+      <div id="dropOverlay" class="drop-overlay">
+        <div class="drop-card">
+          <div class="drop-icon">◇</div>
+          <h2>拖入 SmartPlant 3D 模型文件</h2>
+          <p>支持同时拖入或选择 <code>.vue</code> 与配套 <code>.xml</code> 文件，在浏览器本地纯前端解析渲染，无需上传服务器。</p>
+          <button class="btn primary lg" onclick="document.getElementById('fileInput').click()">选择本地文件</button>
+        </div>
+      </div>
+    </section>
+
+    <aside class="panel right-panel">
+      <div class="panel-header">属性检视器</div>
+      <div id="inspectorContent" class="panel-body">
+        <div class="empty-hint">点击三维视图中的构件以查看几何与工程属性</div>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="statusbar">
+    <span id="statusLeft">就绪 — 请拖入 .vue / .xml 文件</span>
+    <span id="statusRight">左键旋转 · 右键平移 · 滚轮缩放 · 点击拾取构件</span>
+  </footer>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>
