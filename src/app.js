@@ -5,6 +5,8 @@ import { SectionManager } from './tools/sectionManager.js';
 import { MeasureManager } from './tools/measureManager.js';
 import { runClashDetection, exportClashesToCsv } from './tools/clashDetector.js';
 import { ViewpointManager } from './tools/viewpointManager.js';
+import { ViewCube } from './viewer/viewCube.js';
+import { getCachedModel, setCachedModel } from './utils/modelCache.js';
 
 const state = {
   vueData: null,
@@ -60,6 +62,7 @@ const el = {
   // Section controls
   secEnable: document.getElementById('secEnable'),
   secShowBox: document.getElementById('secShowBox'),
+  secStencilCap: document.getElementById('secStencilCap'),
   secReset: document.getElementById('secReset'),
   secXMin: document.getElementById('secXMin'),
   secXMax: document.getElementById('secXMax'),
@@ -98,6 +101,7 @@ const el = {
 let sectionMgr = null;
 let measureMgr = null;
 let vpMgr = null;
+let viewCube = null;
 
 const viewer = new SceneManager(el.viewport, {
   onSelect(id) {
@@ -108,6 +112,7 @@ const viewer = new SceneManager(el.viewport, {
   onRender() {
     if (measureMgr) measureMgr.updateLabels();
     if (vpMgr) vpMgr.updatePinPositions();
+    if (viewCube) viewCube.update();
   },
   onSurfaceClick(hit) {
     if (measureMgr && measureMgr.mode !== 'none') {
@@ -132,6 +137,55 @@ const viewer = new SceneManager(el.viewport, {
 sectionMgr = new SectionManager(viewer, syncSectionSliders);
 measureMgr = new MeasureManager(viewer, el.labelLayer, renderMeasureList);
 vpMgr = new ViewpointManager(viewer, sectionMgr, el.labelLayer, renderViewpointList);
+viewCube = new ViewCube(el.viewport.parentElement, viewer);
+viewCube.update();
+
+let parseWorkerInstance = null;
+let parseWorkerJobId = 1;
+
+function parseVueInWorker(buffer, onProgress) {
+  return new Promise((resolve, reject) => {
+    if (typeof Worker === 'undefined') {
+      parseVueFileAsync(buffer, onProgress).then(resolve, reject);
+      return;
+    }
+    try {
+      if (!parseWorkerInstance) {
+        parseWorkerInstance = new Worker(new URL('./workers/parseWorker.js', import.meta.url), { type: 'module' });
+      }
+      const id = parseWorkerJobId++;
+      const handleMsg = (e) => {
+        if (!e.data || e.data.id !== id) return;
+        if (e.data.type === 'progress') {
+          if (onProgress) onProgress(e.data.progress);
+        } else if (e.data.type === 'done') {
+          cleanup();
+          resolve(e.data.vueData);
+        } else if (e.data.type === 'error') {
+          cleanup();
+          reject(new Error(e.data.message));
+        }
+      };
+      const handleErr = () => {
+        cleanup();
+        parseWorkerInstance = null;
+        // Fallback cleanly to main thread if worker module fails
+        parseVueFileAsync(buffer, onProgress).then(resolve, reject);
+      };
+      const cleanup = () => {
+        if (parseWorkerInstance) {
+          parseWorkerInstance.removeEventListener('message', handleMsg);
+          parseWorkerInstance.removeEventListener('error', handleErr);
+        }
+      };
+      parseWorkerInstance.addEventListener('message', handleMsg);
+      parseWorkerInstance.addEventListener('error', handleErr);
+      parseWorkerInstance.postMessage({ id, buffer }, [buffer]);
+    } catch {
+      parseVueFileAsync(buffer, onProgress).then(resolve, reject);
+    }
+  });
+}
 
 function setStatus(left, right) {
   if (left !== undefined) el.statusLeft.textContent = left;
@@ -235,19 +289,30 @@ async function handleFiles(fileList) {
       const buildBase = parseBase + parseSpan;
       const buildSpan = 100 - buildBase;
 
-      showLoading(`读取模型文件 ${vueFile.name}`, readBase, `0.00 MB / ${formatMB(vueFile.size)}`);
-      const buffer = await readFileWithProgress(vueFile, 'arrayBuffer', (loaded, total, pct) => {
-        updateLoading(`读取模型文件 ${vueFile.name}`, readBase + (pct / 100) * readSpan, `${formatMB(loaded)} / ${formatMB(total)}`);
-      });
+      showLoading(`检查本地缓存 ${vueFile.name}`, readBase, `正在检索 IndexedDB 缓存...`);
+      const cached = await getCachedModel(vueFile);
+      let fromCache = false;
+      if (cached && cached.objects && cached.diagnostics) {
+        fromCache = true;
+        state.vueData = cached;
+        updateLoading(`命中本地缓存，极速加载中`, buildBase, `跳过解析，直接构建 ${cached.stats.objectCount} 个对象...`);
+      } else {
+        showLoading(`读取模型文件 ${vueFile.name}`, readBase, `0.00 MB / ${formatMB(vueFile.size)}`);
+        const buffer = await readFileWithProgress(vueFile, 'arrayBuffer', (loaded, total, pct) => {
+          updateLoading(`读取模型文件 ${vueFile.name}`, readBase + (pct / 100) * readSpan, `${formatMB(loaded)} / ${formatMB(total)}`);
+        });
 
-      updateLoading(`解析 .vue 几何与三角化`, parseBase, `正在解析文件头与专业分组...`);
-      state.vueData = await parseVueFileAsync(buffer, ({ current, total, percent, triangles }) => {
-        updateLoading(
-          `解析 .vue 几何与三角化`,
-          parseBase + (percent / 100) * parseSpan,
-          `对象 ${current} / ${total} · 已生成 ${triangles.toLocaleString()} 三角面`
-        );
-      });
+        updateLoading(`后台 Worker 解析 .vue 几何`, parseBase, `正在独立线程解析文件头与专业分组...`);
+        state.vueData = await parseVueInWorker(buffer, ({ current, total, percent, triangles }) => {
+          updateLoading(
+            `后台 Worker 解析 .vue 几何`,
+            parseBase + (percent / 100) * parseSpan,
+            `对象 ${current} / ${total} · 已生成 ${triangles.toLocaleString()} 三角面`
+          );
+        });
+        // Persist parsed geometry into IndexedDB asynchronously
+        setCachedModel(vueFile, state.vueData);
+      }
 
       state.vueByUid.clear();
       for (const obj of state.vueData.objects) {
@@ -275,7 +340,7 @@ async function handleFiles(fileList) {
       const s = state.vueData.stats;
       const xmlMatched = countXmlMatches();
       setStatus(
-        `已加载 ${vueFile.name} (${state.vueData.header.sourceApp} ${state.vueData.header.version}) · 耗时 ${elapsed} ms`,
+        `已加载 ${vueFile.name}${fromCache ? ' [缓存秒开]' : ''} (${state.vueData.header.sourceApp} ${state.vueData.header.version}) · 耗时 ${elapsed} ms`,
         `对象: ${s.objectCount} | 三角面: ${s.totalTriangles.toLocaleString()} | 绘制批次: ${viewer.drawCallCount}${state.xmlData ? ` | XML匹配: ${xmlMatched}` : ''}`
       );
     } else if (xmlFile && state.vueData) {
@@ -966,6 +1031,7 @@ el.secEnable.addEventListener('change', () => {
   el.btnToolSection.classList.toggle('active', sectionMgr.enabled);
 });
 el.secShowBox.addEventListener('change', () => sectionMgr.setShowBox(el.secShowBox.checked));
+el.secStencilCap.addEventListener('change', () => sectionMgr.setStencilCap(el.secStencilCap.checked));
 el.secReset.addEventListener('click', () => {
   sectionMgr.reset();
   syncSectionSliders();
