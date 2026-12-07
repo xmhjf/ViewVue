@@ -7,18 +7,14 @@
  * Supported geometry types:
  *  - 231: Multi-group assembly container
  *  - 230: Transformed geometry group (4x4 double matrix + primitive linked list)
- *  -  14: Planar face with outer boundary loop (lines, polylines, circles, arcs, B-splines)
+ *  -  14: Planar face with outer boundary loop (lines, polylines, circles, arcs)
  *  -  31: Extruded surface / capped solid (circle, polyline, or complex curve along vector)
  *  -  32: Surface of revolution (circle, arc, polyline, or complex curve around axis)
  *  -  33: Ruled surface (loft between two cross-section curves)
- *  -  23: Cone / Frustum / Cylinder (full & partial trimmed)
- *  -  24: B-Spline / NURBS surface (curved/helical handrails, swept tubes)
- *  -  27: B-Spline / NURBS curve
- *  -  29: Sphere
- *  -  30: Torus (full & trimmed elbow)
+ *  -  23: Cone / Frustum
+ *  -  30: Torus
  *  -   4: Standalone polygon / polyline
  *  -  15: Standalone circle / ellipse
- *  -  16: Standalone arc
  *  -   3: Standalone line segment (e.g. structural grids)
  *  -  40: Point marker
  */
@@ -556,6 +552,122 @@ function pushQuad(p00, p10, p11, p01, outPos, outNorm) {
   pushTri(p00, p11, p01, null, outPos, outNorm);
 }
 
+function pushSmoothTri(a, b, c, na, nb, nc, outPos, outNorm) {
+  const e1 = vecSub(b, a);
+  const e2 = vecSub(c, a);
+  if (vecLen(vecCross(e1, e2)) < 1e-12) return;
+  outPos.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+  outNorm.push(na[0], na[1], na[2], nb[0], nb[1], nb[2], nc[0], nc[1], nc[2]);
+}
+
+function pushSmoothQuad(p00, p10, p11, p01, n00, n10, n11, n01, outPos, outNorm) {
+  pushSmoothTri(p00, p10, p11, n00, n10, n11, outPos, outNorm);
+  pushSmoothTri(p00, p11, p01, n00, n11, n01, outPos, outNorm);
+}
+
+/**
+ * Merge inner hole loops into an outer planar 3D polygon using zero-width bridge edges
+ * so the existing ear-clipping triangulator produces exact cutouts (e.g. holed plates/flanges).
+ */
+function mergeHolesIntoOuterLoop(outerPts, holeLoops) {
+  if (!holeLoops || holeLoops.length === 0) return outerPts;
+
+  const cleanLoop = (pts) => {
+    const out = [];
+    for (let i = 0; i < pts.length; i++) {
+      if (out.length === 0 || ptDistSq(out[out.length - 1], pts[i]) > 1e-10) out.push(pts[i]);
+    }
+    if (out.length > 2 && ptDistSq(out[0], out[out.length - 1]) < 1e-10) out.pop();
+    return out;
+  };
+
+  let outer = cleanLoop(outerPts);
+  if (outer.length < 3) return outer;
+
+  // Compute plane normal via Newell's method
+  let nx = 0, ny = 0, nz = 0;
+  for (let i = 0; i < outer.length; i++) {
+    const a = outer[i], b = outer[(i + 1) % outer.length];
+    nx += (a[1] - b[1]) * (a[2] + b[2]);
+    ny += (a[2] - b[2]) * (a[0] + b[0]);
+    nz += (a[0] - b[0]) * (a[1] + b[1]);
+  }
+  const ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz);
+  let ix = 0, iy = 1;
+  if (ax >= ay && ax >= az) { ix = 1; iy = 2; }
+  else if (ay >= ax && ay >= az) { ix = 2; iy = 0; }
+
+  const signedArea2 = (loop) => {
+    let s = 0;
+    for (let i = 0; i < loop.length; i++) {
+      const a = loop[i], b = loop[(i + 1) % loop.length];
+      s += a[ix] * b[iy] - b[ix] * a[iy];
+    }
+    return s;
+  };
+
+  // Ensure outer is CCW (positive 2D area)
+  if (signedArea2(outer) < 0) outer.reverse();
+
+  // Prepare holes: ensure each is CW (opposite to outer) and find rightmost vertex
+  const holes = [];
+  for (const rawHole of holeLoops) {
+    const h = cleanLoop(rawHole);
+    if (h.length < 3) continue;
+    if (signedArea2(h) > 0) h.reverse();
+    let maxIdx = 0;
+    for (let i = 1; i < h.length; i++) {
+      if (h[i][ix] > h[maxIdx][ix]) maxIdx = i;
+    }
+    holes.push({ pts: h, maxIdx, maxX: h[maxIdx][ix] });
+  }
+  // Process holes from rightmost to leftmost
+  holes.sort((a, b) => b.maxX - a.maxX);
+
+  for (const hole of holes) {
+    const hp = hole.pts[hole.maxIdx];
+    // Find closest outer vertex with x >= hp.x (fallback to globally closest)
+    let bestOuterIdx = -1;
+    let bestDist = Infinity;
+    for (let i = 0; i < outer.length; i++) {
+      const op = outer[i];
+      if (op[ix] >= hp[ix] - 1e-6) {
+        const d = (op[ix] - hp[ix]) ** 2 + (op[iy] - hp[iy]) ** 2;
+        if (d < bestDist) {
+          bestDist = d;
+          bestOuterIdx = i;
+        }
+      }
+    }
+    if (bestOuterIdx === -1) {
+      for (let i = 0; i < outer.length; i++) {
+        const op = outer[i];
+        const d = (op[ix] - hp[ix]) ** 2 + (op[iy] - hp[iy]) ** 2;
+        if (d < bestDist) {
+          bestDist = d;
+          bestOuterIdx = i;
+        }
+      }
+    }
+    if (bestOuterIdx === -1) continue;
+
+    // Splice hole into outer loop via bridge: outer[..bestOuterIdx] -> hole[maxIdx..maxIdx] -> outer[bestOuterIdx..]
+    const rotatedHole = [
+      ...hole.pts.slice(hole.maxIdx),
+      ...hole.pts.slice(0, hole.maxIdx),
+      hole.pts[hole.maxIdx],
+    ];
+    outer = [
+      ...outer.slice(0, bestOuterIdx + 1),
+      ...rotatedHole,
+      outer[bestOuterIdx],
+      ...outer.slice(bestOuterIdx + 1),
+    ];
+  }
+
+  return outer;
+}
+
 function resampleCurve(pts, targetCount) {
   if (pts.length === targetCount) return pts;
   if (pts.length < 2) return Array(targetCount).fill(pts[0] || [0, 0, 0]);
@@ -583,25 +695,39 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
     const numB = view.getUint32(dp + 0x4c, true);
     if (numB === 0 || numB > 100) return;
 
-    const bPos = base + blRel;
-    if (bPos + 8 > view.byteLength) return;
-    const loopRel = view.getUint32(bPos, true);
-    const numCurves = view.getUint32(bPos + 4, true);
-    if (numCurves === 0 || numCurves > 2000) return;
+    const readBoundaryLoop = (bi) => {
+      const bPos = base + blRel + bi * 12;
+      if (bPos + 8 > view.byteLength) return [];
+      const loopRel = view.getUint32(bPos, true);
+      const numCurves = view.getUint32(bPos + 4, true);
+      if (numCurves === 0 || numCurves > 2000) return [];
+      const lPos = base + loopRel;
+      if (lPos + numCurves * 8 > view.byteLength) return [];
+      const segs = [];
+      for (let ci = 0; ci < numCurves; ci++) {
+        const cRel = view.getUint32(lPos + ci * 8, true);
+        const cType = view.getUint32(lPos + ci * 8 + 4, true);
+        const pts = sampleCurve(view, base, cRel, cType, CURVE_SEGMENTS, diag);
+        if (pts.length >= 2) segs.push(pts);
+      }
+      return chainCurveSegments(segs);
+    };
 
-    const lPos = base + loopRel;
-    if (lPos + numCurves * 8 > view.byteLength) return;
-    const segs = [];
-    for (let ci = 0; ci < numCurves; ci++) {
-      const cRel = view.getUint32(lPos + ci * 8, true);
-      const cType = view.getUint32(lPos + ci * 8 + 4, true);
-      const pts = sampleCurve(view, base, cRel, cType, CURVE_SEGMENTS, diag);
-      if (pts.length >= 2) segs.push(pts);
+    const outerPts = readBoundaryLoop(0);
+    if (outerPts.length < 3) return;
+
+    let finalPoly = outerPts;
+    if (numB > 1) {
+      const holeLoops = [];
+      for (let bi = 1; bi < Math.min(numB, 32); bi++) {
+        const hPts = readBoundaryLoop(bi);
+        if (hPts.length >= 3) holeLoops.push(hPts);
+      }
+      if (holeLoops.length > 0) {
+        finalPoly = mergeHolesIntoOuterLoop(outerPts, holeLoops);
+      }
     }
-    const loopPts = chainCurveSegments(segs);
-    if (loopPts.length >= 3) {
-      triangulatePlanarPolygon(loopPts, outPos, outNorm, mat);
-    }
+    triangulatePlanarPolygon(finalPoly, outPos, outNorm, mat);
     return;
   }
 
@@ -619,12 +745,23 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
 
     const extLen = vecLen(extVec);
     if (extLen > 1e-9) {
+      const isCircular = cType === 15 || cType === 16;
+      let circleCenter = null;
+      if (isCircular && base + cRel + 24 <= view.byteLength) {
+        circleCenter = readVec3(view, base + cRel);
+      }
       for (let i = 0; i < pts.length - 1; i++) {
         const a0 = transformPoint(pts[i], mat);
         const b0 = transformPoint(pts[i + 1], mat);
         const a1 = transformPoint(vecAdd(pts[i], extVec), mat);
         const b1 = transformPoint(vecAdd(pts[i + 1], extVec), mat);
-        pushQuad(a0, b0, b1, a1, outPos, outNorm);
+        if (circleCenter) {
+          const na = vecNorm(transformDir(vecSub(pts[i], circleCenter), mat));
+          const nb = vecNorm(transformDir(vecSub(pts[i + 1], circleCenter), mat));
+          pushSmoothQuad(a0, b0, b1, a1, na, nb, nb, na, outPos, outNorm);
+        } else {
+          pushQuad(a0, b0, b1, a1, outPos, outNorm);
+        }
       }
     }
 
@@ -783,20 +920,24 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
     const segs = Math.max(4, Math.round((thetaSweep / (Math.PI * 2)) * CURVE_SEGMENTS));
     const ring0 = [];
     const ring1 = [];
+    const norms = [];
+    const slope = cosH / sinH;
     for (let i = 0; i <= segs; i++) {
       const a = thetaStart + (thetaSweep * i) / segs;
       const ca = Math.cos(a), sa = Math.sin(a);
       const radial = [uDir[0] * ca + vDir[0] * sa, uDir[1] * ca + vDir[1] * sa, uDir[2] * ca + vDir[2] * sa];
       ring0.push(transformPoint(vecAdd(botCenter, vecScale(radial, rMin)), mat));
       ring1.push(transformPoint(vecAdd(topCenter, vecScale(radial, rMax)), mat));
+      const localN = vecNorm(vecSub(radial, vecScale(axis, slope)));
+      norms.push(vecNorm(transformDir(localN, mat)));
     }
     for (let i = 0; i < segs; i++) {
       if (rMax < 1e-7) {
-        pushTri(ring0[i], ring0[i + 1], ring1[i], null, outPos, outNorm);
+        pushSmoothTri(ring0[i], ring0[i + 1], ring1[i], norms[i], norms[i + 1], norms[i], outPos, outNorm);
       } else if (rMin < 1e-7) {
-        pushTri(ring0[i], ring1[i + 1], ring1[i], null, outPos, outNorm);
+        pushSmoothTri(ring0[i], ring1[i + 1], ring1[i], norms[i], norms[i + 1], norms[i], outPos, outNorm);
       } else {
-        pushQuad(ring0[i], ring0[i + 1], ring1[i + 1], ring1[i], outPos, outNorm);
+        pushSmoothQuad(ring0[i], ring0[i + 1], ring1[i + 1], ring1[i], norms[i], norms[i + 1], norms[i + 1], norms[i], outPos, outNorm);
       }
     }
     return;
@@ -851,28 +992,40 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
 
     const majorSegs = Math.max(4, Math.round((phiSweep / (Math.PI * 2)) * TORUS_MAJOR_SEGMENTS));
     const rings = [];
+    const normRings = [];
     for (let i = 0; i <= majorSegs; i++) {
       const phi = phiStart + (phiSweep * i) / majorSegs;
       const cp = Math.cos(phi), sp = Math.sin(phi);
       const radial = [uDir[0] * cp + vDir[0] * sp, uDir[1] * cp + vDir[1] * sp, uDir[2] * cp + vDir[2] * sp];
       const ringCenter = vecAdd(center, vecScale(radial, majorR));
       const ring = [];
+      const nRing = [];
       for (let j = 0; j <= TORUS_MINOR_SEGMENTS; j++) {
         const theta = (Math.PI * 2 * j) / TORUS_MINOR_SEGMENTS;
-        const ct = Math.cos(theta) * minorR;
-        const st = Math.sin(theta) * minorR;
+        const ct = Math.cos(theta), st = Math.sin(theta);
+        const nLocal = [
+          radial[0] * ct + normal[0] * st,
+          radial[1] * ct + normal[1] * st,
+          radial[2] * ct + normal[2] * st,
+        ];
         const pt = [
-          ringCenter[0] + radial[0] * ct + normal[0] * st,
-          ringCenter[1] + radial[1] * ct + normal[1] * st,
-          ringCenter[2] + radial[2] * ct + normal[2] * st,
+          ringCenter[0] + nLocal[0] * minorR,
+          ringCenter[1] + nLocal[1] * minorR,
+          ringCenter[2] + nLocal[2] * minorR,
         ];
         ring.push(transformPoint(pt, mat));
+        nRing.push(vecNorm(transformDir(nLocal, mat)));
       }
       rings.push(ring);
+      normRings.push(nRing);
     }
     for (let i = 0; i < majorSegs; i++) {
       for (let j = 0; j < TORUS_MINOR_SEGMENTS; j++) {
-        pushQuad(rings[i][j], rings[i + 1][j], rings[i + 1][j + 1], rings[i][j + 1], outPos, outNorm);
+        pushSmoothQuad(
+          rings[i][j], rings[i + 1][j], rings[i + 1][j + 1], rings[i][j + 1],
+          normRings[i][j], normRings[i + 1][j], normRings[i + 1][j + 1], normRings[i][j + 1],
+          outPos, outNorm
+        );
       }
     }
     return;
@@ -887,24 +1040,33 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
     const latSegs = 8;
     const lonSegs = 12;
     const rings = [];
+    const normRings = [];
     for (let i = 0; i <= latSegs; i++) {
       const phi = (Math.PI * i) / latSegs;
       const sp = Math.sin(phi), cp = Math.cos(phi);
       const ring = [];
+      const nRing = [];
       for (let j = 0; j <= lonSegs; j++) {
         const theta = (Math.PI * 2 * j) / lonSegs;
+        const nLocal = [sp * Math.cos(theta), sp * Math.sin(theta), cp];
         const pt = [
-          center[0] + radius * sp * Math.cos(theta),
-          center[1] + radius * sp * Math.sin(theta),
-          center[2] + radius * cp,
+          center[0] + radius * nLocal[0],
+          center[1] + radius * nLocal[1],
+          center[2] + radius * nLocal[2],
         ];
         ring.push(transformPoint(pt, mat));
+        nRing.push(vecNorm(transformDir(nLocal, mat)));
       }
       rings.push(ring);
+      normRings.push(nRing);
     }
     for (let i = 0; i < latSegs; i++) {
       for (let j = 0; j < lonSegs; j++) {
-        pushQuad(rings[i][j], rings[i + 1][j], rings[i + 1][j + 1], rings[i][j + 1], outPos, outNorm);
+        pushSmoothQuad(
+          rings[i][j], rings[i + 1][j], rings[i + 1][j + 1], rings[i][j + 1],
+          normRings[i][j], normRings[i + 1][j], normRings[i + 1][j + 1], normRings[i][j + 1],
+          outPos, outNorm
+        );
       }
     }
     return;
