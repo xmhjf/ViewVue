@@ -1278,3 +1278,12 @@ window.addEventListener('drop', (e) => {
   if (state.vueData) el.dropOverlay.classList.add('hidden');
   handleFiles(e.dataTransfer.files);
 });
+
+// Sync Three.js viewport background with Studio Dark / Light theme toggle
+window.addEventListener('viewvue:theme', (e) => {
+  const isLight = e.detail?.theme === 'light';
+  if (viewer?.scene?.background) {
+    viewer.scene.background.setHex(isLight ? 0xe7edf5 : 0x0b1019);
+    viewer.requestRender(2);
+  }
+});

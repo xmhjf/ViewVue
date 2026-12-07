@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ViewVue — SmartPlant 3D (.vue / .xml) Navisworks-Style Web Review</title>
-  <link rel="stylesheet" href="./styles.css?v=20261207d" />
+  <title>ViewVue Studio — SmartPlant 3D (.vue / .xml) Web Review</title>
+  <link rel="stylesheet" href="./styles.css?v=20261207e" />
   <script type="importmap">
     {
       "imports": {
@@ -16,90 +16,321 @@
   </script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="logo-dot"></span>
-      <strong>ViewVue</strong>
-      <span class="subtitle">3D Plant Review</span>
-    </div>
+  <!-- Hidden File Inputs -->
+  <input id="fileInput" type="file" accept=".vue,.xml" multiple hidden />
+  <input id="importJsonInput" type="file" accept=".json" hidden />
 
-    <div class="toolbar">
-      <input id="fileInput" type="file" accept=".vue,.xml" multiple hidden />
-      <input id="importJsonInput" type="file" accept=".json" hidden />
-      <button id="btnOpen" class="btn primary">打开 .vue / .xml</button>
-      <span class="divider"></span>
-
-      <select id="navMode" class="select" title="导航模式">
-        <option value="orbit">环绕 (Orbit)</option>
-        <option value="walk">漫游 (Walk WASD)</option>
-      </select>
-      <select id="projMode" class="select" title="相机投影">
-        <option value="perspective">透视</option>
-        <option value="orthographic">正交</option>
-      </select>
-      <span class="divider"></span>
-
-      <button id="btnFitAll" class="btn" title="适应全图 (快捷键 F)">全图</button>
-      <button id="btnFitSel" class="btn" title="定位选中构件">定位</button>
-      <button class="btn" data-view="iso">等轴</button>
-      <button class="btn" data-view="top">顶</button>
-      <button class="btn" data-view="front">前</button>
-      <button class="btn" data-view="right">右</button>
-      <span class="divider"></span>
-
-      <select id="renderMode" class="select" title="着色模式">
-        <option value="shaded">实体着色</option>
-        <option value="wireframe">线框模式</option>
-        <option value="xray">半透明 X-Ray</option>
-      </select>
-      <button id="btnDiscColor" class="btn" title="按专业一键着色 / 恢复原材质">专业着色</button>
-      <span class="divider"></span>
-
-      <button id="btnIsolate" class="btn" title="孤立选中 (I)">孤立</button>
-      <button id="btnHide" class="btn" title="隐藏选中 (H)">隐藏</button>
-      <button id="btnShowAll" class="btn">全显</button>
-      <span class="divider"></span>
-
-      <button id="btnToolSection" class="btn tool-btn" title="剖切盒">剖切</button>
-      <button id="btnToolMeasure" class="btn tool-btn" title="点到点测距">测距</button>
-      <button id="btnToolCoords" class="btn tool-btn" title="坐标拾取">坐标</button>
-      <button id="btnToolPin" class="btn tool-btn" title="放置三维审查图钉">图钉</button>
-      <button id="btnSnapshot" class="btn" title="导出高清 PNG 截图">截图</button>
-      <button id="btnAudit" class="btn hidden" title="查看模型完整性自检报告">体检</button>
-    </div>
-  </header>
-
-  <main class="workspace">
-    <!-- Left Docking Panel -->
-    <aside class="panel left-panel">
-      <div class="panel-tabs cols-3">
-        <button class="tab-btn active" data-left-tab="disciplines">专业分组</button>
-        <button class="tab-btn" data-left-tab="xml">工厂层级</button>
-        <button class="tab-btn" data-left-tab="sets">查询/集合</button>
-      </div>
-      <div id="leftSearchWrap" class="search-box">
-        <input id="searchInput" type="text" placeholder="搜索构件名称、类型或 UID..." />
-      </div>
-      <div id="treeContent" class="panel-body">
-        <div class="empty-hint">请加载 .vue（及可选 .xml）文件</div>
-      </div>
-    </aside>
-
-    <!-- Central 3D Viewport -->
+  <!-- Full-Bleed Immersive 3D Viewport -->
+  <main class="studio-stage">
     <section class="viewport-wrap">
       <div id="viewport" class="viewport"></div>
       <div id="labelLayer" class="label-layer"></div>
-      <div id="walkHint" class="walk-hint hidden">漫游模式：W/A/S/D 移动 · Q/E 升降 · Shift 加速 · 左键拖拽环顾</div>
+      <div id="walkHint" class="walk-hint hidden">
+        <span class="pulse-dot"></span>
+        漫游模式：<strong>W/A/S/D</strong> 移动 · <strong>Q/E</strong> 升降 · <strong>Shift</strong> 加速 · 左键环顾
+      </div>
 
+      <!-- Top-Left Floating Brand & File Bar -->
+      <div class="hud-top-left glass-bar">
+        <div class="brand">
+          <svg class="brand-svg" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 2.5L20.5 7.25V16.75L12 21.5L3.5 16.75V7.25L12 2.5Z" stroke="url(#vvGrad)" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M12 12L20.5 7.25M12 12V21.5M12 12L3.5 7.25" stroke="url(#vvGrad)" stroke-width="1.5" stroke-linejoin="round"/>
+            <circle cx="12" cy="12" r="2.2" fill="#38bdf8"/>
+            <defs>
+              <linearGradient id="vvGrad" x1="3.5" y1="2.5" x2="20.5" y2="21.5" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#38bdf8"/>
+                <stop offset="1" stop-color="#818cf8"/>
+              </linearGradient>
+            </defs>
+          </svg>
+          <div class="brand-text">
+            <strong>ViewVue</strong>
+            <span class="subtitle">STUDIO</span>
+          </div>
+        </div>
+        <span class="divider"></span>
+        <button id="btnOpen" class="btn primary pill" title="打开本地 .vue / .xml 文件">
+          <svg class="ic" viewBox="0 0 20 20" fill="none"><path d="M3 6.5A1.5 1.5 0 014.5 5h3.2l1.6 1.8H15.5A1.5 1.5 0 0117 8.3v6.2a1.5 1.5 0 01-1.5 1.5h-11A1.5 1.5 0 013 14.5v-8z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+          <span>打开模型</span>
+        </button>
+        <button id="btnToggleLeft" class="btn icon-btn active" title="展开/收起左侧目录树">
+          <svg class="ic" viewBox="0 0 20 20" fill="none"><rect x="2.5" y="3.5" width="15" height="13" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M7.5 3.5v13" stroke="currentColor" stroke-width="1.5"/></svg>
+        </button>
+        <button id="btnAudit" class="btn pill hidden" title="查看模型完整性自检报告">体检</button>
+      </div>
+
+      <!-- Top-Center / Right Floating Display Bar (sits cleanly left of ViewCube) -->
+      <div class="hud-top-right glass-bar">
+        <select id="projMode" class="select ghost-select" title="相机投影">
+          <option value="perspective">透视</option>
+          <option value="orthographic">正交</option>
+        </select>
+        <span class="divider"></span>
+        <select id="renderMode" class="select ghost-select" title="着色模式">
+          <option value="shaded">实体着色</option>
+          <option value="wireframe">线框模式</option>
+          <option value="xray">X-Ray 透视</option>
+        </select>
+        <button id="btnDiscColor" class="btn pill" title="按专业一键着色 / 恢复原材质">
+          <svg class="ic" viewBox="0 0 20 20" fill="none"><circle cx="7.5" cy="8" r="2.2" fill="#38bdf8"/><circle cx="12.8" cy="8" r="2.2" fill="#34d399"/><circle cx="10.2" cy="12.8" r="2.2" fill="#f97316"/></svg>
+          <span>专业色</span>
+        </button>
+        <span class="divider"></span>
+        <button id="btnSnapshot" class="btn icon-btn" title="导出高清 PNG 截图">
+          <svg class="ic" viewBox="0 0 20 20" fill="none"><path d="M3.5 6.8a1.5 1.5 0 011.5-1.5h1.8l1-1.6h4.4l1 1.6H15a1.5 1.5 0 011.5 1.5v7.7A1.5 1.5 0 0115 16H5a1.5 1.5 0 01-1.5-1.5V6.8z" stroke="currentColor" stroke-width="1.5"/><circle cx="10" cy="10.6" r="2.6" stroke="currentColor" stroke-width="1.5"/></svg>
+        </button>
+        <button id="btnTheme" class="btn icon-btn" title="切换暗夜工业 / 浅色工程主题">
+          <svg class="ic" viewBox="0 0 20 20" fill="none"><path d="M10 3v1.6M10 15.4V17M4.9 4.9l1.1 1.1M14 14l1.1 1.1M3 10h1.6M15.4 10H17M4.9 15.1L6 14M14 6l1.1-1.1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="10" cy="10" r="3" stroke="currentColor" stroke-width="1.5"/></svg>
+        </button>
+        <button id="btnToggleRight" class="btn icon-btn active" title="展开/收起右侧审查面板">
+          <svg class="ic" viewBox="0 0 20 20" fill="none"><rect x="2.5" y="3.5" width="15" height="13" rx="2" stroke="currentColor" stroke-width="1.5"/><path d="M12.5 3.5v13" stroke="currentColor" stroke-width="1.5"/></svg>
+        </button>
+      </div>
+
+      <!-- Floating Left Explorer Panel -->
+      <aside id="leftPanel" class="panel floating-panel left-panel">
+        <div class="panel-header">
+          <div class="segmented-tabs cols-3">
+            <button class="tab-btn active" data-left-tab="disciplines">专业分组</button>
+            <button class="tab-btn" data-left-tab="xml">工厂层级</button>
+            <button class="tab-btn" data-left-tab="sets">查询/集合</button>
+          </div>
+        </div>
+        <div id="leftSearchWrap" class="search-box">
+          <svg class="search-ic" viewBox="0 0 20 20" fill="none"><circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.6"/><path d="M13.2 13.2L17 17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          <input id="searchInput" type="text" placeholder="搜索构件名称、类型或 UID..." />
+        </div>
+        <div id="treeContent" class="panel-body">
+          <div class="empty-hint">请加载 .vue（及可选 .xml）文件</div>
+        </div>
+      </aside>
+
+      <!-- Floating Right Workbench Panel -->
+      <aside id="rightPanel" class="panel floating-panel right-panel">
+        <div class="panel-header">
+          <div class="segmented-tabs cols-5">
+            <button class="tab-btn active" data-right-tab="inspector">属性</button>
+            <button class="tab-btn" data-right-tab="section">剖切</button>
+            <button class="tab-btn" data-right-tab="measure">测量</button>
+            <button class="tab-btn" data-right-tab="clash">碰撞</button>
+            <button class="tab-btn" data-right-tab="viewpoints">视点</button>
+          </div>
+        </div>
+
+        <!-- 1. Inspector Tab -->
+        <div id="tab-inspector" class="panel-body right-tab-pane">
+          <div class="empty-hint">点击三维视图中的构件以查看几何与工程属性</div>
+        </div>
+
+        <!-- 2. Sectioning Tab -->
+        <div id="tab-section" class="panel-body right-tab-pane hidden">
+          <div class="tool-section">
+            <div class="tool-row">
+              <label class="check-label"><input id="secEnable" type="checkbox" /> 启用三维剖切盒</label>
+              <button id="secReset" class="btn sm">重置范围</button>
+            </div>
+            <div class="tool-row">
+              <label class="check-label"><input id="secShowBox" type="checkbox" checked /> 显示剖切线框与 6 面拖拽手柄</label>
+            </div>
+            <div class="tool-row">
+              <label class="check-label"><input id="secStencilCap" type="checkbox" /> 剖切断面封口 (Stencil Cap)</label>
+            </div>
+            <div class="hint-text">支持直接在三维视图中按住红(X)/绿(Y)/蓝(Z)箭头手柄推拉 6 个剖切面，或用下方滑块微调。</div>
+          </div>
+          <div class="tool-section">
+            <div class="slider-group">
+              <div class="slider-head"><span>东向 X (Min / Max)</span><span id="secXVal" class="mono">-</span></div>
+              <input id="secXMin" type="range" step="0.05" />
+              <input id="secXMax" type="range" step="0.05" />
+            </div>
+            <div class="slider-group">
+              <div class="slider-head"><span>北向 Y (Min / Max)</span><span id="secYVal" class="mono">-</span></div>
+              <input id="secYMin" type="range" step="0.05" />
+              <input id="secYMax" type="range" step="0.05" />
+            </div>
+            <div class="slider-group">
+              <div class="slider-head"><span>标高 Z (Min / Max)</span><span id="secZVal" class="mono">-</span></div>
+              <input id="secZMin" type="range" step="0.05" />
+              <input id="secZMax" type="range" step="0.05" />
+            </div>
+          </div>
+        </div>
+
+        <!-- 3. Measure Tab -->
+        <div id="tab-measure" class="panel-body right-tab-pane hidden">
+          <div class="tool-section">
+            <div class="btn-row">
+              <button id="mBtnDist" class="btn full">点到点测距</button>
+              <button id="mBtnCoord" class="btn full">坐标拾取</button>
+              <button id="mBtnClear" class="btn">清空</button>
+            </div>
+            <div class="hint-text">开启测距后在模型上依次点击两点，将显示直线距离 D 及 ΔX/ΔY/ΔZ（SmartPlant 真实米制坐标）。按 Esc 退出测量。</div>
+          </div>
+          <div id="measureList" class="card-list">
+            <div class="empty-hint">暂无测量记录</div>
+          </div>
+        </div>
+
+        <!-- 4. Clash Detective Tab -->
+        <div id="tab-clash" class="panel-body right-tab-pane hidden">
+          <div class="tool-section">
+            <div class="field-row">
+              <label>专业 A（红）</label>
+              <select id="clashDiscA" class="select full"></select>
+            </div>
+            <div class="field-row">
+              <label>专业 B（绿）</label>
+              <select id="clashDiscB" class="select full"></select>
+            </div>
+            <div class="field-row">
+              <label>检查模式</label>
+              <select id="clashMode" class="select full">
+                <option value="hard">硬碰撞 (Hard Clash)</option>
+                <option value="clearance">净距不足 (Clearance)</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label>容差 (mm)</label>
+              <input id="clashTol" type="number" class="input full" value="10" min="0" step="5" />
+            </div>
+            <div class="btn-row">
+              <button id="btnRunClash" class="btn primary full">运行碰撞检查</button>
+            </div>
+            <div class="btn-row" style="margin-top:6px;">
+              <button id="btnClearClash" class="btn full">清除高亮</button>
+              <button id="btnExportClash" class="btn full">导出 CSV</button>
+            </div>
+          </div>
+          <div id="clashSummary" class="summary-bar hidden"></div>
+          <div id="clashList" class="card-list">
+            <div class="empty-hint">选择两个专业并点击「运行碰撞检查」</div>
+          </div>
+        </div>
+
+        <!-- 5. Viewpoints & Review Pins Tab -->
+        <div id="tab-viewpoints" class="panel-body right-tab-pane hidden">
+          <div class="tool-section">
+            <input id="vpTitle" type="text" class="input full" placeholder="视点/批注标题（可选）" />
+            <textarea id="vpNote" class="textarea full" rows="2" placeholder="审查意见或整改说明..."></textarea>
+            <div class="btn-row">
+              <button id="btnSaveVp" class="btn primary full">保存当前视点</button>
+              <button id="btnPlacePin" class="btn full">放置 3D 图钉</button>
+            </div>
+            <div class="btn-row" style="margin-top:6px;">
+              <button id="btnExportVp" class="btn full">导出 JSON</button>
+              <button id="btnImportVp" class="btn full">导入 JSON</button>
+            </div>
+          </div>
+          <div id="vpList" class="card-list">
+            <div class="empty-hint">暂无保存的视点或审查批注</div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Bottom-Center Floating CAD Dock -->
+      <nav class="cad-dock glass-bar" aria-label="三维工具坞">
+        <div class="dock-group">
+          <select id="navMode" class="select ghost-select dock-select" title="导航模式">
+            <option value="orbit">环绕</option>
+            <option value="walk">漫游</option>
+          </select>
+          <button id="btnFitAll" class="dock-btn" title="适应全图 (快捷键 F)">
+            <svg class="ic" viewBox="0 0 20 20" fill="none"><path d="M3.5 7V4.5a1 1 0 011-1H7M13 3.5h2.5a1 1 0 011 1V7M16.5 13v2.5a1 1 0 01-1 1H13M7 16.5H4.5a1 1 0 01-1-1V13" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            <span>全图</span>
+          </button>
+          <button id="btnFitSel" class="dock-btn" title="定位选中构件">
+            <svg class="ic" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="4" stroke="currentColor" stroke-width="1.6"/><path d="M10 3v2.5M10 14.5V17M3 10h2.5M14.5 10H17" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            <span>定位</span>
+          </button>
+        </div>
+
+        <span class="divider"></span>
+
+        <div class="dock-group view-pills">
+          <button class="dock-mini" data-view="iso" title="等轴测视图">ISO</button>
+          <button class="dock-mini" data-view="top" title="顶视图">顶</button>
+          <button class="dock-mini" data-view="front" title="前视图">前</button>
+          <button class="dock-mini" data-view="right" title="右视图">右</button>
+        </div>
+
+        <span class="divider"></span>
+
+        <div class="dock-group">
+          <button id="btnIsolate" class="dock-btn" title="孤立选中 (I)">
+            <svg class="ic" viewBox="0 0 20 20" fill="none"><rect x="6.5" y="6.5" width="7" height="7" rx="1.2" stroke="currentColor" stroke-width="1.6"/><path d="M3.5 5.5v-2h2M14.5 3.5h2v2M16.5 14.5v2h-2M5.5 16.5h-2v-2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <span>孤立</span>
+          </button>
+          <button id="btnHide" class="dock-btn" title="隐藏选中 (H)">
+            <svg class="ic" viewBox="0 0 20 20" fill="none"><path d="M3 10s2.6-4.5 7-4.5 7 4.5 7 4.5-2.6 4.5-7 4.5S3 10 3 10z" stroke="currentColor" stroke-width="1.5"/><path d="M4 16L16 4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            <span>隐藏</span>
+          </button>
+          <button id="btnShowAll" class="dock-btn" title="显示全部构件">
+            <svg class="ic" viewBox="0 0 20 20" fill="none"><path d="M3 10s2.6-4.5 7-4.5 7 4.5 7 4.5-2.6 4.5-7 4.5S3 10 3 10z" stroke="currentColor" stroke-width="1.5"/><circle cx="10" cy="10" r="2.1" fill="currentColor"/></svg>
+            <span>全显</span>
+          </button>
+        </div>
+
+        <span class="divider"></span>
+
+        <div class="dock-group">
+          <button id="btnToolSection" class="dock-btn tool-btn" title="三维剖切盒">
+            <svg class="ic" viewBox="0 0 20 20" fill="none"><path d="M4 6l6-3 6 3v8l-6 3-6-3V6z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M3 10h14" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="2 2"/></svg>
+            <span>剖切</span>
+          </button>
+          <button id="btnToolMeasure" class="dock-btn tool-btn" title="点到点测距">
+            <svg class="ic" viewBox="0 0 20 20" fill="none"><path d="M3.5 13.5L13.5 3.5l3 3-10 10-3-3z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M7.5 9.5l1.5 1.5M10 7l1.5 1.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <span>测距</span>
+          </button>
+          <button id="btnToolCoords" class="dock-btn tool-btn" title="坐标拾取">
+            <svg class="ic" viewBox="0 0 20 20" fill="none"><path d="M10 16.5s5-4.4 5-8.2a5 5 0 10-10 0c0 3.8 5 8.2 5 8.2z" stroke="currentColor" stroke-width="1.5"/><circle cx="10" cy="8.3" r="1.8" fill="currentColor"/></svg>
+            <span>坐标</span>
+          </button>
+          <button id="btnToolPin" class="dock-btn tool-btn" title="放置三维审查图钉">
+            <svg class="ic" viewBox="0 0 20 20" fill="none"><path d="M7 3.5h6l-1 4.2 2.2 2.3H5.8L8 7.7 7 3.5zM10 10v6.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>图钉</span>
+          </button>
+        </div>
+      </nav>
+
+      <!-- Minimal Floating Status Pill (Bottom-Left) -->
+      <div class="hud-status glass-bar">
+        <span class="status-dot"></span>
+        <span id="statusLeft">就绪 — 拖入 .vue / .xml 文件</span>
+        <span class="divider"></span>
+        <span id="statusRight" class="status-meta">F 全图 · I 孤立 · H 隐藏 · Esc 取消</span>
+      </div>
+
+      <!-- Modern Glass Welcome Drop Overlay -->
       <div id="dropOverlay" class="drop-overlay">
         <div class="drop-card">
-          <div class="drop-icon">◇</div>
-          <h2>拖入 SmartPlant 3D 模型文件</h2>
-          <p>支持同时拖入或选择 <code>.vue</code> 与配套 <code>.xml</code> 文件，支持剖切、测距、碰撞检查、视点批注与选择集审查。</p>
-          <button class="btn primary lg" onclick="document.getElementById('fileInput').click()">选择本地文件</button>
+          <div class="drop-emblem">
+            <svg viewBox="0 0 48 48" fill="none">
+              <path d="M24 5L41 14.5V33.5L24 43L7 33.5V14.5L24 5Z" stroke="url(#heroG)" stroke-width="2.2" stroke-linejoin="round"/>
+              <path d="M24 24L41 14.5M24 24V43M24 24L7 14.5" stroke="url(#heroG)" stroke-width="1.8" stroke-linejoin="round"/>
+              <circle cx="24" cy="24" r="4" fill="#38bdf8"/>
+              <defs>
+                <linearGradient id="heroG" x1="7" y1="5" x2="41" y2="43" gradientUnits="userSpaceOnUse">
+                  <stop stop-color="#38bdf8"/>
+                  <stop offset="1" stop-color="#818cf8"/>
+                </linearGradient>
+              </defs>
+            </svg>
+          </div>
+          <div class="drop-kicker">SMARTPLANT 3D WEB REVIEW</div>
+          <h2>拖入 <code>.vue</code> 与 <code>.xml</code> 模型文件</h2>
+          <p>纯浏览器本地解析，零上传泄密风险。支持设计端工厂目录树复原、500 MB+ 压缩合批加载、三维剖切、碰撞检查与视点批注。</p>
+          <div class="drop-chips">
+            <span>设计端工厂目录树</span>
+            <span>Worker 压缩合批</span>
+            <span>两级拾取</span>
+            <span>剖切 / 测距 / 碰撞</span>
+          </div>
+          <button class="btn primary lg pill" onclick="document.getElementById('fileInput').click()">选择本地模型文件</button>
         </div>
       </div>
 
+      <!-- Loading Progress Overlay -->
       <div id="loadingOverlay" class="loading-overlay hidden" role="status" aria-live="polite">
         <div class="loading-card">
           <div class="loading-head">
@@ -113,133 +344,44 @@
         </div>
       </div>
     </section>
-
-    <!-- Right Review Workbench Panel -->
-    <aside class="panel right-panel">
-      <div class="panel-tabs cols-5">
-        <button class="tab-btn active" data-right-tab="inspector">属性</button>
-        <button class="tab-btn" data-right-tab="section">剖切</button>
-        <button class="tab-btn" data-right-tab="measure">测量</button>
-        <button class="tab-btn" data-right-tab="clash">碰撞</button>
-        <button class="tab-btn" data-right-tab="viewpoints">视点</button>
-      </div>
-
-      <!-- 1. Inspector Tab -->
-      <div id="tab-inspector" class="panel-body right-tab-pane">
-        <div class="empty-hint">点击三维视图中的构件以查看几何与工程属性</div>
-      </div>
-
-      <!-- 2. Sectioning Tab -->
-      <div id="tab-section" class="panel-body right-tab-pane hidden">
-        <div class="tool-section">
-          <div class="tool-row">
-            <label class="check-label"><input id="secEnable" type="checkbox" /> 启用三维剖切盒</label>
-            <button id="secReset" class="btn sm">重置范围</button>
-          </div>
-          <div class="tool-row">
-            <label class="check-label"><input id="secShowBox" type="checkbox" checked /> 显示剖切线框与 6 面拖拽手柄</label>
-          </div>
-          <div class="tool-row">
-            <label class="check-label"><input id="secStencilCap" type="checkbox" /> 剖切断面封口 (Stencil Cap)</label>
-          </div>
-          <div class="hint-text">支持直接在三维视图中按住红(X)/绿(Y)/蓝(Z)箭头手柄推拉 6 个剖切面，或用下方滑块微调。</div>
-        </div>
-        <div class="tool-section">
-          <div class="slider-group">
-            <div class="slider-head"><span>东向 X (Min / Max)</span><span id="secXVal" class="mono">-</span></div>
-            <input id="secXMin" type="range" step="0.05" />
-            <input id="secXMax" type="range" step="0.05" />
-          </div>
-          <div class="slider-group">
-            <div class="slider-head"><span>北向 Y (Min / Max)</span><span id="secYVal" class="mono">-</span></div>
-            <input id="secYMin" type="range" step="0.05" />
-            <input id="secYMax" type="range" step="0.05" />
-          </div>
-          <div class="slider-group">
-            <div class="slider-head"><span>标高 Z (Min / Max)</span><span id="secZVal" class="mono">-</span></div>
-            <input id="secZMin" type="range" step="0.05" />
-            <input id="secZMax" type="range" step="0.05" />
-          </div>
-        </div>
-      </div>
-
-      <!-- 3. Measure Tab -->
-      <div id="tab-measure" class="panel-body right-tab-pane hidden">
-        <div class="tool-section">
-          <div class="btn-row">
-            <button id="mBtnDist" class="btn">点到点测距</button>
-            <button id="mBtnCoord" class="btn">坐标拾取</button>
-            <button id="mBtnClear" class="btn">清空</button>
-          </div>
-          <div class="hint-text">开启测距后在模型上依次点击两点，将显示直线距离 D 及 ΔX/ΔY/ΔZ（SmartPlant 真实米制坐标）。按 Esc 退出测量。</div>
-        </div>
-        <div id="measureList" class="card-list">
-          <div class="empty-hint">暂无测量记录</div>
-        </div>
-      </div>
-
-      <!-- 4. Clash Detective Tab -->
-      <div id="tab-clash" class="panel-body right-tab-pane hidden">
-        <div class="tool-section">
-          <div class="field-row">
-            <label>专业 A（红）</label>
-            <select id="clashDiscA" class="select full"></select>
-          </div>
-          <div class="field-row">
-            <label>专业 B（绿）</label>
-            <select id="clashDiscB" class="select full"></select>
-          </div>
-          <div class="field-row">
-            <label>检查模式</label>
-            <select id="clashMode" class="select full">
-              <option value="hard">硬碰撞 (Hard Clash)</option>
-              <option value="clearance">净距不足 (Clearance)</option>
-            </select>
-          </div>
-          <div class="field-row">
-            <label>容差 (mm)</label>
-            <input id="clashTol" type="number" class="input full" value="10" min="0" step="5" />
-          </div>
-          <div class="btn-row">
-            <button id="btnRunClash" class="btn primary full">运行碰撞检查</button>
-          </div>
-          <div class="btn-row" style="margin-top:6px;">
-            <button id="btnClearClash" class="btn full">清除高亮</button>
-            <button id="btnExportClash" class="btn full">导出 CSV</button>
-          </div>
-        </div>
-        <div id="clashSummary" class="summary-bar hidden"></div>
-        <div id="clashList" class="card-list">
-          <div class="empty-hint">选择两个专业并点击「运行碰撞检查」</div>
-        </div>
-      </div>
-
-      <!-- 5. Viewpoints & Review Pins Tab -->
-      <div id="tab-viewpoints" class="panel-body right-tab-pane hidden">
-        <div class="tool-section">
-          <input id="vpTitle" type="text" class="input full" placeholder="视点/批注标题（可选）" />
-          <textarea id="vpNote" class="textarea full" rows="2" placeholder="审查意见或整改说明..."></textarea>
-          <div class="btn-row">
-            <button id="btnSaveVp" class="btn primary full">保存当前视点</button>
-            <button id="btnPlacePin" class="btn full">放置 3D 图钉</button>
-          </div>
-          <div class="btn-row" style="margin-top:6px;">
-            <button id="btnExportVp" class="btn full">导出 JSON</button>
-            <button id="btnImportVp" class="btn full">导入 JSON</button>
-          </div>
-        </div>
-        <div id="vpList" class="card-list">
-          <div class="empty-hint">暂无保存的视点或审查批注</div>
-        </div>
-      </div>
-    </aside>
   </main>
 
-  <footer class="statusbar">
-    <span id="statusLeft">就绪 — 请拖入 .vue / .xml 文件</span>
-    <span id="statusRight">左键旋转 · 右键平移 · 滚轮缩放 · F 全图 · I 孤立 · H 隐藏 · Esc 取消</span>
-  </footer>
+  <script>
+    // Lightweight Studio UI shell bindings (panel collapse & theme switcher)
+    (function () {
+      const leftPanel = document.getElementById('leftPanel');
+      const rightPanel = document.getElementById('rightPanel');
+      const btnLeft = document.getElementById('btnToggleLeft');
+      const btnRight = document.getElementById('btnToggleRight');
+      const btnTheme = document.getElementById('btnTheme');
 
-  <script type="module" src="./src/app.js?v=20261207d"></script>
+      btnLeft?.addEventListener('click', () => {
+        const collapsed = leftPanel.classList.toggle('collapsed');
+        btnLeft.classList.toggle('active', !collapsed);
+      });
+      btnRight?.addEventListener('click', () => {
+        const collapsed = rightPanel.classList.toggle('collapsed');
+        btnRight.classList.toggle('active', !collapsed);
+      });
+
+      // Auto-expand right panel when clicking Dock review tools
+      ['btnToolSection', 'btnToolMeasure', 'btnToolCoords', 'btnToolPin', 'btnAudit'].forEach((id) => {
+        document.getElementById(id)?.addEventListener('click', () => {
+          if (rightPanel.classList.contains('collapsed')) {
+            rightPanel.classList.remove('collapsed');
+            btnRight?.classList.add('active');
+          }
+        });
+      });
+
+      btnTheme?.addEventListener('click', () => {
+        const root = document.documentElement;
+        const next = root.dataset.theme === 'light' ? 'dark' : 'light';
+        root.dataset.theme = next;
+        window.dispatchEvent(new CustomEvent('viewvue:theme', { detail: { theme: next } }));
+      });
+    })();
+  </script>
+  <script type="module" src="./src/app.js?v=20261207e"></script>
 </body>
 </html>
