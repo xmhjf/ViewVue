@@ -337,3 +337,76 @@ body { display: flex; flex-direction: column; }
 .audit-item { padding: 6px 8px; border-bottom: 1px solid rgba(38, 50, 68, 0.5); cursor: pointer; font-size: 11px; }
 .audit-item:hover { background: rgba(56, 189, 248, 0.12); }
 .audit-item:last-child { border-bottom: none; }
+
+/* Interactive 3D ViewCube (Top-Right of Viewport) */
+.viewcube-wrap {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 92px;
+  height: 92px;
+  z-index: 16;
+  user-select: none;
+  pointer-events: none;
+}
+.vc-home {
+  position: absolute;
+  top: -2px;
+  left: -2px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: rgba(21, 28, 38, 0.88);
+  color: var(--accent);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  z-index: 2;
+}
+.vc-home:hover { background: var(--accent); color: #082f49; }
+.vc-scene {
+  width: 72px;
+  height: 72px;
+  margin: 12px auto 0;
+  perspective: 260px;
+  pointer-events: auto;
+}
+.vc-cube {
+  width: 100%;
+  height: 100%;
+  position: relative;
+  transform-style: preserve-3d;
+  transition: transform 0.04s linear;
+}
+.vc-face {
+  position: absolute;
+  width: 72px;
+  height: 72px;
+  background: rgba(27, 36, 50, 0.82);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #e2e8f0;
+  font-size: 15px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  backface-visibility: visible;
+  transition: background 0.12s, color 0.12s;
+}
+.vc-face:hover {
+  background: rgba(56, 189, 248, 0.35);
+  color: #fff;
+  border-color: #38bdf8;
+}
+.vc-front  { transform: rotateY(0deg) translateZ(36px); }
+.vc-back   { transform: rotateY(180deg) translateZ(36px); }
+.vc-right  { transform: rotateY(90deg) translateZ(36px); }
+.vc-left   { transform: rotateY(-90deg) translateZ(36px); }
+.vc-top    { transform: rotateX(90deg) translateZ(36px); }
+.vc-bottom { transform: rotateX(-90deg) translateZ(36px); }

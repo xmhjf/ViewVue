@@ -7,16 +7,15 @@ import * as THREE from 'three';
  *  - 6 real-time clipping planes in SmartPlant 3D coordinates (East X, North Y, Elevation Z)
  *  - Blue wireframe bounding box + 6 interactive color-coded 3D face drag handles
  *    directly in the viewport (hover highlights the corresponding face plane; drag to slice)
+ *  - Optional Stencil Cap cross-section solid fill
  *  - Seamless OrbitControls lock during drag + bidirectional sync with UI sliders
  */
 
 const FACE_DEFS = [
-  // key, spIndex (0..5), axis ('x'|'y'|'z'), worldAxis (Three.js dir), sign (+1/-1 outward), color, spScale (+1 or -1 for world->SP delta)
   { key: 'xMin', idx: 0, axis: 'x', normal: new THREE.Vector3(-1, 0, 0), worldAxis: new THREE.Vector3(1, 0, 0), spSign: 1, color: 0xef4444 },
   { key: 'xMax', idx: 3, axis: 'x', normal: new THREE.Vector3(1, 0, 0), worldAxis: new THREE.Vector3(1, 0, 0), spSign: 1, color: 0xef4444 },
   { key: 'zMin', idx: 2, axis: 'z', normal: new THREE.Vector3(0, -1, 0), worldAxis: new THREE.Vector3(0, 1, 0), spSign: 1, color: 0x38bdf8 },
   { key: 'zMax', idx: 5, axis: 'z', normal: new THREE.Vector3(0, 1, 0), worldAxis: new THREE.Vector3(0, 1, 0), spSign: 1, color: 0x38bdf8 },
-  // SmartPlant Y maps to -worldZ (worldZ = -spY + pos.z)
   { key: 'yMax', idx: 4, axis: 'y', normal: new THREE.Vector3(0, 0, -1), worldAxis: new THREE.Vector3(0, 0, 1), spSign: -1, color: 0x22c55e },
   { key: 'yMin', idx: 1, axis: 'y', normal: new THREE.Vector3(0, 0, 1), worldAxis: new THREE.Vector3(0, 0, 1), spSign: -1, color: 0x22c55e },
 ];
@@ -27,7 +26,12 @@ export class SectionManager {
     this.onChange = onChange;
     this.enabled = false;
     this.showBox = true;
-    this.bounds = [0, 0, 0, 10, 10, 10]; // [minX, minY, minZ, maxX, maxY, maxZ] in SP3D coords
+    this.stencilCapEnabled = false;
+    this.stencilGroup = new THREE.Group();
+    this.stencilGroup.visible = false;
+    this.viewer.scene.add(this.stencilGroup);
+    this.capMeshes = [];
+    this.bounds = [0, 0, 0, 10, 10, 10];
     this.current = [0, 0, 0, 10, 10, 10];
 
     this.planes = [
@@ -43,23 +47,20 @@ export class SectionManager {
     this.gizmoGroup.visible = false;
     this.viewer.scene.add(this.gizmoGroup);
 
-    // Wireframe visual box helper in Three.js world space
     const boxGeom = new THREE.BoxGeometry(1, 1, 1);
     const edges = new THREE.EdgesGeometry(boxGeom);
     const edgeMat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85 });
     this.boxHelper = new THREE.LineSegments(edges, edgeMat);
     this.gizmoGroup.add(this.boxHelper);
 
-    // 6 face highlight planes + 6 interactive 3D arrow-pad drag handles
     this.faceItems = [];
     this.pickableHandles = [];
     this._buildFaceGizmos();
 
-    // Drag state
     this.raycaster = new THREE.Raycaster();
     this.pointer = new THREE.Vector2();
     this.hoveredItem = null;
-    this.activeDrag = null; // { item, dragPlane, startHit, startVal }
+    this.activeDrag = null;
     this._suppressNextPointerUp = false;
 
     this._bindPointerEvents();
@@ -72,7 +73,6 @@ export class SectionManager {
     const up = new THREE.Vector3(0, 1, 0);
 
     for (const def of FACE_DEFS) {
-      // Translucent face highlight plane (visible on hover / drag)
       const faceMat = new THREE.MeshBasicMaterial({
         color: def.color,
         transparent: true,
@@ -82,11 +82,9 @@ export class SectionManager {
       });
       const faceMesh = new THREE.Mesh(planeGeom, faceMat);
       faceMesh.renderOrder = 15;
-      // Orient plane so its +Z normal aligns with def.normal
       faceMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), def.normal);
       this.gizmoGroup.add(faceMesh);
 
-      // Interactive 3D handle group (disk + outward arrow cone)
       const handleGroup = new THREE.Group();
       handleGroup.quaternion.setFromUnitVectors(up, def.normal);
 
@@ -104,7 +102,6 @@ export class SectionManager {
       cone.position.y = 0.5;
       cone.renderOrder = 25;
 
-      // Invisible larger hit sphere for effortless grabbing
       const hitMesh = new THREE.Mesh(
         new THREE.SphereGeometry(0.85, 10, 10),
         new THREE.MeshBasicMaterial({ visible: false })
@@ -166,7 +163,6 @@ export class SectionManager {
   _bindPointerEvents() {
     const dom = this.viewer.renderer.domElement;
 
-    // Capture phase so section handle drags cleanly take priority over OrbitControls & object picking
     dom.addEventListener(
       'pointerdown',
       (e) => {
@@ -271,7 +267,6 @@ export class SectionManager {
     window.addEventListener('pointerup', endDrag);
     window.addEventListener('pointercancel', endDrag);
 
-    // Suppress canvas pointerup click immediately after finishing a handle drag
     dom.addEventListener(
       'pointerup',
       (e) => {
@@ -306,6 +301,115 @@ export class SectionManager {
     this.setEnabled(false);
   }
 
+  setStencilCap(enabled) {
+    this.stencilCapEnabled = Boolean(enabled);
+    this._rebuildStencilCaps();
+    this.viewer.requestRender(2);
+  }
+
+  _clearStencilCaps() {
+    while (this.stencilGroup.children.length > 0) {
+      const ch = this.stencilGroup.children.pop();
+      if (ch.userData?.ownGeom && ch.geometry) ch.geometry.dispose();
+      if (ch.material) ch.material.dispose();
+    }
+    this.capMeshes = [];
+    this.stencilGroup.visible = false;
+  }
+
+  _rebuildStencilCaps() {
+    this._clearStencilCaps();
+    if (!this.enabled || !this.stencilCapEnabled || !this.viewer.batches.length) return;
+
+    const planeGeom = new THREE.PlaneGeometry(1, 1);
+    const pMatPos = this.viewer.modelGroup.position;
+
+    for (let pi = 0; pi < 6; pi++) {
+      const plane = this.planes[pi];
+      const otherPlanes = this.planes.filter((_, idx) => idx !== pi);
+
+      const backMat = new THREE.MeshBasicMaterial({
+        colorWrite: false,
+        depthWrite: false,
+        depthTest: false,
+        side: THREE.BackSide,
+        clippingPlanes: [plane],
+        stencilWrite: true,
+        stencilRef: 0,
+        stencilFunc: THREE.AlwaysStencilFunc,
+        stencilFail: THREE.IncrementWrapStencilOp,
+        stencilZFail: THREE.IncrementWrapStencilOp,
+        stencilZPass: THREE.IncrementWrapStencilOp,
+      });
+      const frontMat = new THREE.MeshBasicMaterial({
+        colorWrite: false,
+        depthWrite: false,
+        depthTest: false,
+        side: THREE.FrontSide,
+        clippingPlanes: [plane],
+        stencilWrite: true,
+        stencilRef: 0,
+        stencilFunc: THREE.AlwaysStencilFunc,
+        stencilFail: THREE.DecrementWrapStencilOp,
+        stencilZFail: THREE.DecrementWrapStencilOp,
+        stencilZPass: THREE.DecrementWrapStencilOp,
+      });
+
+      const maskGroup = new THREE.Group();
+      maskGroup.rotation.x = -Math.PI / 2;
+      maskGroup.position.copy(pMatPos);
+      for (const b of this.viewer.batches) {
+        if (!b.mesh.visible) continue;
+        const mBack = new THREE.Mesh(b.mesh.geometry, backMat);
+        mBack.renderOrder = pi + 1;
+        const mFront = new THREE.Mesh(b.mesh.geometry, frontMat);
+        mFront.renderOrder = pi + 1;
+        maskGroup.add(mBack, mFront);
+      }
+      this.stencilGroup.add(maskGroup);
+
+      const capMat = new THREE.MeshStandardMaterial({
+        color: 0x38bdf8,
+        metalness: 0.15,
+        roughness: 0.65,
+        side: THREE.DoubleSide,
+        clippingPlanes: otherPlanes,
+        stencilWrite: true,
+        stencilRef: 0,
+        stencilFunc: THREE.NotEqualStencilFunc,
+        stencilFail: THREE.ReplaceStencilOp,
+        stencilZFail: THREE.ReplaceStencilOp,
+        stencilZPass: THREE.ReplaceStencilOp,
+      });
+      const capMesh = new THREE.Mesh(planeGeom, capMat);
+      capMesh.userData.ownGeom = pi === 0;
+      capMesh.renderOrder = pi + 1.1;
+      capMesh.onAfterRender = (renderer) => renderer.clearStencil();
+      this.stencilGroup.add(capMesh);
+      this.capMeshes.push({ pi, plane, mesh: capMesh });
+    }
+    this.stencilGroup.visible = true;
+    this._syncCapMeshes();
+  }
+
+  _syncCapMeshes() {
+    if (!this.stencilGroup.visible || this.capMeshes.length === 0) return;
+    const size = this.boxHelper.scale;
+    const center = this.boxHelper.position;
+    const maxDim = Math.max(size.x, size.y, size.z, 10) * 1.5;
+    const coplanar = new THREE.Vector3();
+    const target = new THREE.Vector3();
+    for (const { plane, mesh } of this.capMeshes) {
+      plane.coplanarPoint(coplanar);
+      const dist = plane.distanceToPoint(center);
+      coplanar.copy(center).addScaledVector(plane.normal, -dist);
+      mesh.position.copy(coplanar);
+      target.copy(coplanar).sub(plane.normal);
+      mesh.lookAt(target);
+      mesh.scale.set(maxDim, maxDim, 1);
+    }
+  }
+
   setEnabled(enabled) {
     this.enabled = Boolean(enabled);
     this.viewer.renderer.localClippingEnabled = this.enabled;
@@ -313,8 +417,10 @@ export class SectionManager {
     if (this.enabled) {
       this._updatePlanes();
       this.viewer.setClippingPlanes(this.planes);
+      if (this.stencilCapEnabled) this._rebuildStencilCaps();
     } else {
       this._setHovered(null);
+      this._clearStencilCaps();
       this.viewer.setClippingPlanes([]);
     }
     this.viewer.requestRender(2);
@@ -328,7 +434,6 @@ export class SectionManager {
   }
 
   setRange(axis, minVal, maxVal) {
-    // axis: 'x' | 'y' | 'z' in SmartPlant 3D coordinates
     const idx = axis === 'x' ? 0 : axis === 'y' ? 1 : 2;
     this.current[idx] = Math.min(minVal, maxVal - 0.05);
     this.current[idx + 3] = Math.max(maxVal, minVal + 0.05);
@@ -359,9 +464,6 @@ export class SectionManager {
   }
 
   _updatePlanes() {
-    // Convert SP3D [minX, minY, minZ]..[maxX, maxY, maxZ] to Three.js world space
-    // modelGroup has rotation.x = -PI/2 and position = (-cx, -minZ_model, cy)
-    // So worldX = spX + pos.x, worldY = spZ + pos.y, worldZ = -spY + pos.z
     const p = this.viewer.modelGroup.position;
     const [spMinX, spMinY, spMinZ, spMaxX, spMaxY, spMaxZ] = this.current;
 
@@ -372,7 +474,6 @@ export class SectionManager {
     const wMinZ = -spMaxY + p.z;
     const wMaxZ = -spMinY + p.z;
 
-    // Three.js clips points where normal.dot(point) + constant < 0
     this.planes[0].set(new THREE.Vector3(1, 0, 0), -wMinX);
     this.planes[1].set(new THREE.Vector3(-1, 0, 0), wMaxX);
     this.planes[2].set(new THREE.Vector3(0, 1, 0), -wMinY);
@@ -380,7 +481,6 @@ export class SectionManager {
     this.planes[4].set(new THREE.Vector3(0, 0, 1), -wMinZ);
     this.planes[5].set(new THREE.Vector3(0, 0, -1), wMaxZ);
 
-    // Update visual wireframe box
     const sx = Math.max(0.01, wMaxX - wMinX);
     const sy = Math.max(0.01, wMaxY - wMinY);
     const sz = Math.max(0.01, wMaxZ - wMinZ);
@@ -391,7 +491,6 @@ export class SectionManager {
     this.boxHelper.scale.set(sx, sy, sz);
     this.boxHelper.position.set(cx, cy, cz);
 
-    // Update the 6 face highlight planes and center drag handles
     for (const item of this.faceItems) {
       const k = item.def.key;
       if (k === 'xMin') {
@@ -422,5 +521,6 @@ export class SectionManager {
       const mult = this.activeDrag?.item === item ? 1.35 : this.hoveredItem === item ? 1.25 : 1.0;
       this._updateHandleScale(item, mult);
     }
+    this._syncCapMeshes();
   }
 }
