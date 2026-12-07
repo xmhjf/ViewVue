@@ -1,17 +1,14 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
-/**
- * High-Performance Three.js 3D Scene Manager for SmartPlant Review (.vue) models.
- *
- * Performance architecture for large plant models (10,000+ objects):
- *  - Merges geometry by (discipline × material) into batched BufferGeometries
- *    reducing WebGL draw calls from O(N objects) down to ~20-80 batches.
- *  - Maintains O(1) faceIndex -> vueObjectId lookup tables for instant raycast picking.
- *  - Supports per-object selection highlight (dedicated overlay mesh), hide, isolate,
- *    and show-all without splitting batches.
- *  - On-demand rendering (renders only on camera movement, resize, or state change).
- */
+const DISCIPLINE_PALETTE = {
+  Piping: 0x38bdf8,
+  Equipment: 0x34d399,
+  Structure: 0xf97316,
+  Cableway: 0xa78bfa,
+  Supports: 0xfacc15,
+};
+
 export class SceneManager {
   constructor(container, callbacks = {}) {
     this.container = container;
@@ -22,12 +19,27 @@ export class SceneManager {
 
     const w = container.clientWidth || 800;
     const h = container.clientHeight || 600;
-    this.camera = new THREE.PerspectiveCamera(45, w / h, 0.05, 5000);
-    this.camera.position.set(45, 35, 45);
+    this.aspect = w / h;
+
+    this.perspCamera = new THREE.PerspectiveCamera(45, this.aspect, 0.05, 5000);
+    this.perspCamera.position.set(45, 35, 45);
+
+    this.orthoSize = 25;
+    this.orthoCamera = new THREE.OrthographicCamera(
+      -this.orthoSize * this.aspect,
+      this.orthoSize * this.aspect,
+      this.orthoSize,
+      -this.orthoSize,
+      -2000,
+      5000
+    );
+    this.camera = this.perspCamera;
+    this.projection = 'perspective';
 
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance',
+      preserveDrawingBuffer: true,
     });
     this.renderer.setSize(w, h);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
@@ -46,17 +58,14 @@ export class SceneManager {
     this.modelGroup.rotation.x = -Math.PI / 2;
     this.scene.add(this.modelGroup);
 
-    this.highlightMaterial = new THREE.MeshPhongMaterial({
-      color: 0x38bdf8,
-      emissive: 0x0284c7,
-      emissiveIntensity: 0.7,
-      shininess: 60,
-      side: THREE.DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: -1,
-      polygonOffsetUnits: -1,
-    });
-    this.highlightMesh = null;
+    this.clippingPlanes = [];
+
+    this.highlightMaterial = this._makeOverlayMat(0x38bdf8, 0x0284c7);
+    this.clashMatA = this._makeOverlayMat(0xef4444, 0xb91c1c);
+    this.clashMatB = this._makeOverlayMat(0x22c55e, 0x15803d);
+
+    this.overlayGroup = new THREE.Group();
+    this.modelGroup.add(this.overlayGroup);
 
     this.vueData = null;
     this.batches = [];
@@ -66,8 +75,12 @@ export class SceneManager {
     this.pickableMeshes = [];
     this.selectedId = null;
     this.renderMode = 'shaded';
+    this.dimOthersActive = false;
     this.modelBounds = new THREE.Box3();
     this.drawCallCount = 0;
+
+    this.navMode = 'orbit';
+    this.pressedKeys = new Set();
 
     this.raycaster = new THREE.Raycaster();
     this.pointer = new THREE.Vector2();
@@ -78,6 +91,20 @@ export class SceneManager {
 
     this._bindEvents();
     this._loop();
+  }
+
+  _makeOverlayMat(color, emissive) {
+    return new THREE.MeshPhongMaterial({
+      color,
+      emissive,
+      emissiveIntensity: 0.65,
+      shininess: 60,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+      clippingPlanes: this.clippingPlanes,
+    });
   }
 
   _setupLights() {
@@ -126,12 +153,30 @@ export class SceneManager {
       const w = this.container.clientWidth;
       const h = this.container.clientHeight;
       if (w === 0 || h === 0) return;
-      this.camera.aspect = w / h;
-      this.camera.updateProjectionMatrix();
+      this.aspect = w / h;
+      this.perspCamera.aspect = this.aspect;
+      this.perspCamera.updateProjectionMatrix();
+      this.orthoCamera.left = -this.orthoSize * this.aspect;
+      this.orthoCamera.right = this.orthoSize * this.aspect;
+      this.orthoCamera.top = this.orthoSize;
+      this.orthoCamera.bottom = -this.orthoSize;
+      this.orthoCamera.updateProjectionMatrix();
       this.renderer.setSize(w, h);
       this.requestRender(2);
     };
     window.addEventListener('resize', this._onResize);
+
+    window.addEventListener('keydown', (e) => {
+      if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+      const k = e.key.toLowerCase();
+      if (['w', 'a', 's', 'd', 'q', 'e', 'shift', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) {
+        this.pressedKeys.add(k);
+        if (this.navMode === 'walk') this.requestRender(10);
+      }
+    });
+    window.addEventListener('keyup', (e) => {
+      this.pressedKeys.delete(e.key.toLowerCase());
+    });
 
     const dom = this.renderer.domElement;
     dom.addEventListener('wheel', () => this.requestRender(25), { passive: true });
@@ -145,28 +190,93 @@ export class SceneManager {
       const dy = e.clientY - this._pointerDownPos.y;
       if (Math.hypot(dx, dy) > 4) return;
 
-      const rect = dom.getBoundingClientRect();
-      this.pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-
-      this.raycaster.setFromCamera(this.pointer, this.camera);
-      const visibleBatches = this.pickableMeshes.filter((m) => m.visible);
-      const hits = this.raycaster.intersectObjects(visibleBatches, false);
-      if (hits.length > 0) {
-        const hit = hits[0];
-        const batch = hit.object.userData.batch;
-        if (batch && hit.faceIndex !== undefined && hit.faceIndex < batch.faceObjectIds.length) {
-          const hitId = batch.faceObjectIds[hit.faceIndex];
-          this.selectObject(hitId);
-          return;
-        }
+      const hit = this.pickSurface(e.clientX, e.clientY);
+      if (this.callbacks.onSurfaceClick && this.callbacks.onSurfaceClick(hit)) {
+        return;
       }
-      this.selectObject(null);
+      this.selectObject(hit ? hit.objectId : null);
     });
+  }
+
+  pickSurface(clientX, clientY) {
+    const dom = this.renderer.domElement;
+    const rect = dom.getBoundingClientRect();
+    this.pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    const visibleBatches = this.pickableMeshes.filter((m) => m.visible);
+    const hits = this.raycaster.intersectObjects(visibleBatches, false);
+
+    for (const hit of hits) {
+      if (this.clippingPlanes.length > 0) {
+        let clipped = false;
+        for (const pl of this.clippingPlanes) {
+          if (pl.distanceToPoint(hit.point) < -1e-4) {
+            clipped = true;
+            break;
+          }
+        }
+        if (clipped) continue;
+      }
+
+      const batch = hit.object.userData.batch;
+      if (batch && hit.faceIndex !== undefined && hit.faceIndex < batch.faceObjectIds.length) {
+        const objectId = batch.faceObjectIds[hit.faceIndex];
+        const worldPoint = hit.point.clone();
+        const p = this.modelGroup.position;
+        const spPoint = [
+          worldPoint.x - p.x,
+          -(worldPoint.z - p.z),
+          worldPoint.y - p.y,
+        ];
+        return { objectId, worldPoint, spPoint };
+      }
+    }
+    return null;
+  }
+
+  projectToScreen(worldPos) {
+    const v = worldPos.clone().project(this.camera);
+    if (v.z > 1 || v.z < -1) return { x: 0, y: 0, visible: false };
+    const w = this.container.clientWidth;
+    const h = this.container.clientHeight;
+    return {
+      x: (v.x * 0.5 + 0.5) * w,
+      y: (-v.y * 0.5 + 0.5) * h,
+      visible: true,
+    };
+  }
+
+  _updateWalkMovement() {
+    if (this.navMode !== 'walk' || this.pressedKeys.size === 0) return false;
+    const speed = this.pressedKeys.has('shift') ? 0.55 : 0.18;
+    const forward = new THREE.Vector3();
+    this.camera.getWorldDirection(forward);
+    forward.normalize();
+    const right = new THREE.Vector3().crossVectors(forward, this.camera.up).normalize();
+    const move = new THREE.Vector3();
+
+    if (this.pressedKeys.has('w') || this.pressedKeys.has('arrowup')) move.addScaledVector(forward, speed);
+    if (this.pressedKeys.has('s') || this.pressedKeys.has('arrowdown')) move.addScaledVector(forward, -speed);
+    if (this.pressedKeys.has('d') || this.pressedKeys.has('arrowright')) move.addScaledVector(right, speed);
+    if (this.pressedKeys.has('a') || this.pressedKeys.has('arrowleft')) move.addScaledVector(right, -speed);
+    if (this.pressedKeys.has('e')) move.y += speed;
+    if (this.pressedKeys.has('q')) move.y -= speed;
+
+    if (move.lengthSq() > 0) {
+      this.camera.position.add(move);
+      this.controls.target.add(move);
+      return true;
+    }
+    return false;
   }
 
   _loop() {
     requestAnimationFrame(() => this._loop());
+    if (this._updateWalkMovement()) {
+      this._needsRender = true;
+    }
     if (this._dampingFrames > 0) {
       this._dampingFrames--;
       this.controls.update();
@@ -175,7 +285,66 @@ export class SceneManager {
     if (this._needsRender) {
       this._needsRender = false;
       this.renderer.render(this.scene, this.camera);
+      if (this.callbacks.onRender) this.callbacks.onRender();
     }
+  }
+
+  setNavMode(mode) {
+    this.navMode = mode;
+    this.pressedKeys.clear();
+    if (mode === 'walk') {
+      const dir = new THREE.Vector3();
+      this.camera.getWorldDirection(dir);
+      this.controls.target.copy(this.camera.position).addScaledVector(dir, 3.0);
+      this.controls.update();
+    }
+    this.requestRender(2);
+  }
+
+  setProjection(type) {
+    if (type === this.projection) return;
+    this.projection = type;
+    const pos = this.camera.position.clone();
+    const target = this.controls.target.clone();
+    const dist = pos.distanceTo(target);
+
+    if (type === 'orthographic') {
+      const fovRad = (this.perspCamera.fov * Math.PI) / 180;
+      this.orthoSize = Math.max(1, dist * Math.tan(fovRad / 2));
+      this.orthoCamera.left = -this.orthoSize * this.aspect;
+      this.orthoCamera.right = this.orthoSize * this.aspect;
+      this.orthoCamera.top = this.orthoSize;
+      this.orthoCamera.bottom = -this.orthoSize;
+      this.orthoCamera.zoom = 1;
+      this.orthoCamera.position.copy(pos);
+      this.orthoCamera.updateProjectionMatrix();
+      this.camera = this.orthoCamera;
+    } else {
+      this.perspCamera.position.copy(pos);
+      this.perspCamera.updateProjectionMatrix();
+      this.camera = this.perspCamera;
+    }
+
+    this.controls.object = this.camera;
+    this.controls.target.copy(target);
+    this.controls.update();
+    this.requestRender(3);
+  }
+
+  setClippingPlanes(planes) {
+    this.clippingPlanes = planes || [];
+    for (const b of this.batches) {
+      b.material.clippingPlanes = this.clippingPlanes;
+      b.material.needsUpdate = true;
+    }
+    for (const lb of this.lineBatches) {
+      lb.lineSeg.material.clippingPlanes = this.clippingPlanes;
+      lb.lineSeg.material.needsUpdate = true;
+    }
+    this.highlightMaterial.clippingPlanes = this.clippingPlanes;
+    this.clashMatA.clippingPlanes = this.clippingPlanes;
+    this.clashMatB.clippingPlanes = this.clippingPlanes;
+    this.requestRender(2);
   }
 
   clearModel() {
@@ -187,11 +356,9 @@ export class SceneManager {
       lb.lineSeg.geometry.dispose();
       lb.lineSeg.material.dispose();
     }
-    if (this.highlightMesh) {
-      this.highlightMesh.geometry.dispose();
-      this.highlightMesh = null;
-    }
+    this._clearOverlays();
     this.modelGroup.clear();
+    this.modelGroup.add(this.overlayGroup);
     this.batches = [];
     this.lineBatches = [];
     this.objectSlices.clear();
@@ -199,11 +366,15 @@ export class SceneManager {
     this.pickableMeshes = [];
     this.selectedId = null;
     this.vueData = null;
+    this.dimOthersActive = false;
     this.drawCallCount = 0;
   }
 
-  loadVueData(vueData) {
-    this._buildBatchesSync(vueData);
+  _clearOverlays() {
+    while (this.overlayGroup.children.length > 0) {
+      const ch = this.overlayGroup.children.pop();
+      if (ch.geometry) ch.geometry.dispose();
+    }
   }
 
   async loadVueDataAsync(vueData, onProgress = null) {
@@ -280,69 +451,21 @@ export class SceneManager {
     this._finalizeModel();
   }
 
-  _buildBatchesSync(vueData) {
-    this.clearModel();
-    this.vueData = vueData;
-
-    const bb = vueData.bbox;
-    const cx = (bb[0] + bb[3]) * 0.5;
-    const cy = (bb[1] + bb[4]) * 0.5;
-    const minZ = bb[2];
-    this.modelGroup.position.set(-cx, -minZ, cy);
-
-    const meshBuckets = new Map();
-    const lineBuckets = new Map();
-
-    for (const obj of vueData.objects) {
-      if (obj.positions.length > 0) {
-        const key = `${obj.disciplineIndex}_${obj.material.offset}`;
-        let bucket = meshBuckets.get(key);
-        if (!bucket) {
-          bucket = {
-            key,
-            discipline: obj.discipline,
-            materialInfo: obj.material,
-            objects: [],
-            totalFloats: 0,
-            totalFaces: 0,
-          };
-          meshBuckets.set(key, bucket);
-        }
-        bucket.objects.push(obj);
-        bucket.totalFloats += obj.positions.length;
-        bucket.totalFaces += obj.positions.length / 9;
-      }
-      if (obj.linePositions.length > 0) {
-        const lKey = obj.discipline;
-        let lb = lineBuckets.get(lKey);
-        if (!lb) {
-          lb = { discipline: lKey, color: obj.material.diffuse, objects: [], totalFloats: 0 };
-          lineBuckets.set(lKey, lb);
-        }
-        lb.objects.push(obj);
-        lb.totalFloats += obj.linePositions.length;
-      }
-    }
-
-    for (const bucket of meshBuckets.values()) this._createMeshBatch(bucket);
-    for (const lb of lineBuckets.values()) this._createLineBatch(lb);
-    this._finalizeModel();
-  }
-
   _createMeshBatch(bucket) {
     const positions = new Float32Array(bucket.totalFloats);
     const normals = new Float32Array(bucket.totalFloats);
     const faceObjectIds = new Int32Array(bucket.totalFaces);
 
     const matInfo = bucket.materialInfo;
-    const color = new THREE.Color(matInfo.diffuse[0], matInfo.diffuse[1], matInfo.diffuse[2]);
+    const baseColor = new THREE.Color(matInfo.diffuse[0], matInfo.diffuse[1], matInfo.diffuse[2]);
     const material = new THREE.MeshPhongMaterial({
-      color,
+      color: baseColor.clone(),
       specular: new THREE.Color(0x334155),
       shininess: 28,
       transparent: matInfo.opacity < 0.99,
       opacity: matInfo.opacity,
       side: THREE.DoubleSide,
+      clippingPlanes: this.clippingPlanes,
     });
 
     const batch = {
@@ -350,6 +473,7 @@ export class SceneManager {
       discipline: bucket.discipline,
       mesh: null,
       material,
+      baseColor,
       baseOpacity: matInfo.opacity,
       faceObjectIds,
     };
@@ -398,7 +522,12 @@ export class SceneManager {
     const geom = new THREE.BufferGeometry();
     geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     const color = new THREE.Color(lb.color[0], lb.color[1], lb.color[2]);
-    const mat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.65 });
+    const mat = new THREE.LineBasicMaterial({
+      color,
+      transparent: true,
+      opacity: 0.65,
+      clippingPlanes: this.clippingPlanes,
+    });
     const lineSeg = new THREE.LineSegments(geom, mat);
     this.modelGroup.add(lineSeg);
     this.lineBatches.push({ discipline: lb.discipline, lineSeg });
@@ -422,31 +551,88 @@ export class SceneManager {
     this.fitToModel();
   }
 
+  _addOverlayForObject(id, material) {
+    const obj = this.vueData?.objects[id];
+    const slice = this.objectSlices.get(id);
+    if (!obj || obj.positions.length === 0 || (slice && slice.hidden)) return;
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.BufferAttribute(obj.positions, 3));
+    geom.setAttribute('normal', new THREE.BufferAttribute(obj.normals, 3));
+    const mesh = new THREE.Mesh(geom, material);
+    mesh.renderOrder = 10;
+    this.overlayGroup.add(mesh);
+  }
+
   selectObject(id, notify = true) {
-    if (this.highlightMesh) {
-      this.modelGroup.remove(this.highlightMesh);
-      this.highlightMesh.geometry.dispose();
-      this.highlightMesh = null;
-    }
-
+    if (this.dimOthersActive) this.clearClashHighlight();
+    this._clearOverlays();
     this.selectedId = id;
-    if (id !== null && this.vueData && this.vueData.objects[id]) {
-      const obj = this.vueData.objects[id];
-      const slice = this.objectSlices.get(id);
-      if (obj.positions.length > 0 && (!slice || !slice.hidden)) {
-        const geom = new THREE.BufferGeometry();
-        geom.setAttribute('position', new THREE.BufferAttribute(obj.positions, 3));
-        geom.setAttribute('normal', new THREE.BufferAttribute(obj.normals, 3));
-        this.highlightMesh = new THREE.Mesh(geom, this.highlightMaterial);
-        this.highlightMesh.renderOrder = 10;
-        this.modelGroup.add(this.highlightMesh);
-      }
+    if (id !== null) {
+      this._addOverlayForObject(id, this.highlightMaterial);
     }
-
     this.requestRender(2);
     if (notify && this.callbacks.onSelect) {
       this.callbacks.onSelect(id);
     }
+  }
+
+  highlightMultiple(ids) {
+    if (this.dimOthersActive) this.clearClashHighlight();
+    this._clearOverlays();
+    const box = new THREE.Box3();
+    for (const id of ids) {
+      this._addOverlayForObject(id, this.highlightMaterial);
+      const b = this._getObjectWorldBox(id);
+      if (b) box.union(b);
+    }
+    if (!box.isEmpty()) this.fitToBox(box);
+    else this.requestRender(2);
+  }
+
+  highlightClash(idA, idB, dimOthers = true) {
+    this._clearOverlays();
+    this.dimOthersActive = dimOthers;
+    if (dimOthers) {
+      for (const b of this.batches) {
+        b.material.transparent = true;
+        b.material.opacity = 0.14;
+        b.material.depthWrite = false;
+        b.material.needsUpdate = true;
+      }
+    }
+    this._addOverlayForObject(idA, this.clashMatA);
+    this._addOverlayForObject(idB, this.clashMatB);
+
+    const box = new THREE.Box3();
+    const bA = this._getObjectWorldBox(idA);
+    const bB = this._getObjectWorldBox(idB);
+    if (bA) box.union(bA);
+    if (bB) box.union(bB);
+    if (!box.isEmpty()) this.fitToBox(box);
+    else this.requestRender(2);
+  }
+
+  clearClashHighlight() {
+    this._clearOverlays();
+    this.dimOthersActive = false;
+    this.applyRenderMode(this.renderMode);
+  }
+
+  applyDisciplinePalette() {
+    for (const b of this.batches) {
+      const hex = DISCIPLINE_PALETTE[b.discipline] ?? 0x94a3b8;
+      b.material.color.setHex(hex);
+      b.material.needsUpdate = true;
+    }
+    this.requestRender(2);
+  }
+
+  resetOriginalColors() {
+    for (const b of this.batches) {
+      b.material.color.copy(b.baseColor);
+      b.material.needsUpdate = true;
+    }
+    this.requestRender(2);
   }
 
   _setSliceHidden(id, hide) {
@@ -482,19 +668,22 @@ export class SceneManager {
     this.requestRender(2);
   }
 
-  isolateSelected() {
-    if (this.selectedId === null || !this.vueData) return;
+  isolateObjects(idSet) {
+    if (!this.vueData || !idSet || idSet.size === 0) return;
+    const activeDiscs = new Set();
     for (const id of this.objectSlices.keys()) {
-      this._setSliceHidden(id, id !== this.selectedId);
+      const keep = idSet.has(id);
+      this._setSliceHidden(id, !keep);
+      if (keep) activeDiscs.add(this.vueData.objects[id].discipline);
     }
-    const selObj = this.vueData.objects[this.selectedId];
-    for (const b of this.batches) {
-      b.mesh.visible = b.discipline === selObj.discipline;
-    }
-    for (const lb of this.lineBatches) {
-      lb.lineSeg.visible = false;
-    }
+    for (const b of this.batches) b.mesh.visible = activeDiscs.has(b.discipline);
+    for (const lb of this.lineBatches) lb.lineSeg.visible = false;
     this.requestRender(2);
+  }
+
+  isolateSelected() {
+    if (this.selectedId === null) return;
+    this.isolateObjects(new Set([this.selectedId]));
   }
 
   hideSelected() {
@@ -506,6 +695,7 @@ export class SceneManager {
 
   showAll() {
     this.disciplineHidden.clear();
+    if (this.dimOthersActive) this.clearClashHighlight();
     for (const id of this.objectSlices.keys()) {
       this._setSliceHidden(id, false);
     }
@@ -559,14 +749,25 @@ export class SceneManager {
     box.getCenter(center);
     box.getSize(size);
     const maxDim = Math.max(size.x, size.y, size.z, 1);
-    const fov = (this.camera.fov * Math.PI) / 180;
+    const fov = (this.perspCamera.fov * Math.PI) / 180;
     const dist = (maxDim / (2 * Math.tan(fov / 2))) * 1.45;
 
     this.controls.target.copy(center);
     this.camera.position.set(center.x + dist * 0.72, center.y + dist * 0.55, center.z + dist * 0.72);
-    this.camera.near = Math.max(0.02, dist / 2000);
-    this.camera.far = Math.max(2000, dist * 20);
-    this.camera.updateProjectionMatrix();
+    this.perspCamera.near = Math.max(0.02, dist / 2000);
+    this.perspCamera.far = Math.max(2000, dist * 20);
+    this.perspCamera.updateProjectionMatrix();
+
+    if (this.projection === 'orthographic') {
+      this.orthoSize = Math.max(1, maxDim * 0.85);
+      this.orthoCamera.left = -this.orthoSize * this.aspect;
+      this.orthoCamera.right = this.orthoSize * this.aspect;
+      this.orthoCamera.top = this.orthoSize;
+      this.orthoCamera.bottom = -this.orthoSize;
+      this.orthoCamera.zoom = 1;
+      this.orthoCamera.updateProjectionMatrix();
+    }
+
     this.controls.update();
     this.requestRender(3);
   }
@@ -601,5 +802,10 @@ export class SceneManager {
     }
     this.controls.update();
     this.requestRender(3);
+  }
+
+  captureSnapshotDataUrl() {
+    this.renderer.render(this.scene, this.camera);
+    return this.renderer.domElement.toDataURL('image/png');
   }
 }

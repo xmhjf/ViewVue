@@ -1,18 +1,28 @@
 import { parseVueFileAsync } from './parser/vueParser.js';
 import { parseSmartPlantXml } from './parser/xmlParser.js';
 import { SceneManager } from './viewer/sceneManager.js';
+import { SectionManager } from './tools/sectionManager.js';
+import { MeasureManager } from './tools/measureManager.js';
+import { runClashDetection, exportClashesToCsv } from './tools/clashDetector.js';
+import { ViewpointManager } from './tools/viewpointManager.js';
 
 const state = {
   vueData: null,
   xmlData: null,
   vueByUid: new Map(),
-  activeTab: 'disciplines',
+  leftTab: 'disciplines',
+  rightTab: 'inspector',
   searchQuery: '',
   selectedId: null,
+  discColorOverride: false,
+  clashes: [],
+  selectionSets: [],
 };
 
 const el = {
   viewport: document.getElementById('viewport'),
+  labelLayer: document.getElementById('labelLayer'),
+  walkHint: document.getElementById('walkHint'),
   dropOverlay: document.getElementById('dropOverlay'),
   loadingOverlay: document.getElementById('loadingOverlay'),
   loadingTitle: document.getElementById('loadingTitle'),
@@ -20,21 +30,69 @@ const el = {
   progressBar: document.getElementById('progressBar'),
   loadingDetail: document.getElementById('loadingDetail'),
   fileInput: document.getElementById('fileInput'),
+  importJsonInput: document.getElementById('importJsonInput'),
   btnOpen: document.getElementById('btnOpen'),
+  navMode: document.getElementById('navMode'),
+  projMode: document.getElementById('projMode'),
   btnFitAll: document.getElementById('btnFitAll'),
   btnFitSel: document.getElementById('btnFitSel'),
+  renderMode: document.getElementById('renderMode'),
+  btnDiscColor: document.getElementById('btnDiscColor'),
   btnIsolate: document.getElementById('btnIsolate'),
   btnHide: document.getElementById('btnHide'),
   btnShowAll: document.getElementById('btnShowAll'),
-  renderMode: document.getElementById('renderMode'),
+  btnToolSection: document.getElementById('btnToolSection'),
+  btnToolMeasure: document.getElementById('btnToolMeasure'),
+  btnToolCoords: document.getElementById('btnToolCoords'),
+  btnToolPin: document.getElementById('btnToolPin'),
+  btnSnapshot: document.getElementById('btnSnapshot'),
+  leftSearchWrap: document.getElementById('leftSearchWrap'),
   searchInput: document.getElementById('searchInput'),
   treeContent: document.getElementById('treeContent'),
-  inspectorContent: document.getElementById('inspectorContent'),
+  inspectorContent: document.getElementById('tab-inspector'),
   statusLeft: document.getElementById('statusLeft'),
   statusRight: document.getElementById('statusRight'),
-  tabButtons: document.querySelectorAll('.tab-btn'),
+  leftTabBtns: document.querySelectorAll('[data-left-tab]'),
+  rightTabBtns: document.querySelectorAll('[data-right-tab]'),
+  rightTabPanes: document.querySelectorAll('.right-tab-pane'),
   viewButtons: document.querySelectorAll('[data-view]'),
+  secEnable: document.getElementById('secEnable'),
+  secShowBox: document.getElementById('secShowBox'),
+  secReset: document.getElementById('secReset'),
+  secXMin: document.getElementById('secXMin'),
+  secXMax: document.getElementById('secXMax'),
+  secYMin: document.getElementById('secYMin'),
+  secYMax: document.getElementById('secYMax'),
+  secZMin: document.getElementById('secZMin'),
+  secZMax: document.getElementById('secZMax'),
+  secXVal: document.getElementById('secXVal'),
+  secYVal: document.getElementById('secYVal'),
+  secZVal: document.getElementById('secZVal'),
+  mBtnDist: document.getElementById('mBtnDist'),
+  mBtnCoord: document.getElementById('mBtnCoord'),
+  mBtnClear: document.getElementById('mBtnClear'),
+  measureList: document.getElementById('measureList'),
+  clashDiscA: document.getElementById('clashDiscA'),
+  clashDiscB: document.getElementById('clashDiscB'),
+  clashMode: document.getElementById('clashMode'),
+  clashTol: document.getElementById('clashTol'),
+  btnRunClash: document.getElementById('btnRunClash'),
+  btnClearClash: document.getElementById('btnClearClash'),
+  btnExportClash: document.getElementById('btnExportClash'),
+  clashSummary: document.getElementById('clashSummary'),
+  clashList: document.getElementById('clashList'),
+  vpTitle: document.getElementById('vpTitle'),
+  vpNote: document.getElementById('vpNote'),
+  btnSaveVp: document.getElementById('btnSaveVp'),
+  btnPlacePin: document.getElementById('btnPlacePin'),
+  btnExportVp: document.getElementById('btnExportVp'),
+  btnImportVp: document.getElementById('btnImportVp'),
+  vpList: document.getElementById('vpList'),
 };
+
+let sectionMgr = null;
+let measureMgr = null;
+let vpMgr = null;
 
 const viewer = new SceneManager(el.viewport, {
   onSelect(id) {
@@ -42,7 +100,33 @@ const viewer = new SceneManager(el.viewport, {
     renderInspector(id);
     highlightTreeSelection(id);
   },
+  onRender() {
+    if (measureMgr) measureMgr.updateLabels();
+    if (vpMgr) vpMgr.updatePinPositions();
+  },
+  onSurfaceClick(hit) {
+    if (measureMgr && measureMgr.mode !== 'none') {
+      if (hit) measureMgr.handlePick(hit);
+      return true;
+    }
+    if (vpMgr && vpMgr.pinMode) {
+      if (hit) {
+        const title = el.vpTitle.value.trim() || `审查批注 #${vpMgr.viewpoints.length + 1}`;
+        const note = el.vpNote.value.trim();
+        vpMgr.saveCurrentViewpoint(title, note, hit);
+        el.vpTitle.value = '';
+        el.vpNote.value = '';
+        setActiveTool('none');
+      }
+      return true;
+    }
+    return false;
+  },
 });
+
+sectionMgr = new SectionManager(viewer);
+measureMgr = new MeasureManager(viewer, el.labelLayer, renderMeasureList);
+vpMgr = new ViewpointManager(viewer, sectionMgr, el.labelLayer, renderViewpointList);
 
 function setStatus(left, right) {
   if (left !== undefined) el.statusLeft.textContent = left;
@@ -70,14 +154,31 @@ function hideLoading() {
   el.loadingOverlay.classList.add('hidden');
 }
 
+function switchRightTab(tab) {
+  state.rightTab = tab;
+  el.rightTabBtns.forEach((b) => b.classList.toggle('active', b.dataset.rightTab === tab));
+  el.rightTabPanes.forEach((p) => p.classList.toggle('hidden', p.id !== `tab-${tab}`));
+}
+
+function setActiveTool(tool) {
+  measureMgr.setMode(tool === 'distance' || tool === 'coords' ? tool : 'none');
+  vpMgr.setPinMode(tool === 'pin');
+
+  el.btnToolMeasure.classList.toggle('active', tool === 'distance');
+  el.btnToolCoords.classList.toggle('active', tool === 'coords');
+  el.btnToolPin.classList.toggle('active', tool === 'pin');
+  el.mBtnDist.classList.toggle('active', tool === 'distance');
+  el.mBtnCoord.classList.toggle('active', tool === 'coords');
+  el.btnPlacePin.classList.toggle('active', tool === 'pin');
+}
+
 function readFileWithProgress(file, mode, onProgress) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onprogress = (ev) => {
       if (onProgress) {
         const total = ev.lengthComputable ? ev.total : file.size || 1;
-        const loaded = ev.loaded;
-        onProgress(loaded, total, Math.min(100, (loaded / total) * 100));
+        onProgress(ev.loaded, total, Math.min(100, (ev.loaded / total) * 100));
       }
     };
     reader.onerror = () => reject(reader.error || new Error(`读取文件失败: ${file.name}`));
@@ -85,11 +186,8 @@ function readFileWithProgress(file, mode, onProgress) {
       if (onProgress) onProgress(file.size, file.size || 1, 100);
       resolve(reader.result);
     };
-    if (mode === 'text') {
-      reader.readAsText(file, 'utf-8');
-    } else {
-      reader.readAsArrayBuffer(file);
-    }
+    if (mode === 'text') reader.readAsText(file, 'utf-8');
+    else reader.readAsArrayBuffer(file);
   });
 }
 
@@ -111,29 +209,14 @@ async function handleFiles(fileList) {
     const hasBoth = Boolean(vueFile && xmlFile);
 
     if (xmlFile) {
-      const readStart = 0;
       const readSpan = hasBoth ? 12 : 65;
-      showLoading(`读取属性文件 ${xmlFile.name}`, readStart, `0.00 MB / ${formatMB(xmlFile.size)}`);
-      setStatus(`正在读取 ${xmlFile.name}...`);
-
+      showLoading(`读取属性文件 ${xmlFile.name}`, 0, `0.00 MB / ${formatMB(xmlFile.size)}`);
       const xmlText = await readFileWithProgress(xmlFile, 'text', (loaded, total, pct) => {
-        const overall = readStart + (pct / 100) * readSpan;
-        updateLoading(
-          `读取属性文件 ${xmlFile.name}`,
-          overall,
-          `${formatMB(loaded)} / ${formatMB(total)}`
-        );
+        updateLoading(`读取属性文件 ${xmlFile.name}`, (pct / 100) * readSpan, `${formatMB(loaded)} / ${formatMB(total)}`);
       });
-
-      const parsePct = hasBoth ? 16 : 80;
-      updateLoading(`解析 XML 层级与属性`, parsePct, `正在构建工厂层级树 (${xmlFile.name})...`);
+      updateLoading(`解析 XML 层级与属性`, hasBoth ? 16 : 80, `正在构建工厂层级树...`);
       await new Promise((r) => setTimeout(r, 0));
       state.xmlData = parseSmartPlantXml(xmlText);
-      updateLoading(
-        `XML 解析完成`,
-        hasBoth ? 20 : 100,
-        `已解析 ${state.xmlData.stats.totalObjects} 个对象，${state.xmlData.stats.totalRelations} 条关联关系`
-      );
     }
 
     if (vueFile) {
@@ -145,17 +228,11 @@ async function handleFiles(fileList) {
       const buildSpan = 100 - buildBase;
 
       showLoading(`读取模型文件 ${vueFile.name}`, readBase, `0.00 MB / ${formatMB(vueFile.size)}`);
-      setStatus(`正在读取 ${vueFile.name} (${formatMB(vueFile.size)})...`);
-
       const buffer = await readFileWithProgress(vueFile, 'arrayBuffer', (loaded, total, pct) => {
-        updateLoading(
-          `读取模型文件 ${vueFile.name}`,
-          readBase + (pct / 100) * readSpan,
-          `${formatMB(loaded)} / ${formatMB(total)}`
-        );
+        updateLoading(`读取模型文件 ${vueFile.name}`, readBase + (pct / 100) * readSpan, `${formatMB(loaded)} / ${formatMB(total)}`);
       });
 
-      updateLoading(`解析 .vue 几何数据`, parseBase, `正在解析文件头与专业分组...`);
+      updateLoading(`解析 .vue 几何与三角化`, parseBase, `正在解析文件头与专业分组...`);
       state.vueData = await parseVueFileAsync(buffer, ({ current, total, percent, triangles }) => {
         updateLoading(
           `解析 .vue 几何与三角化`,
@@ -172,33 +249,35 @@ async function handleFiles(fileList) {
 
       updateLoading(`构建合批三维场景`, buildBase, `正在按专业与材质合并几何批次...`);
       await viewer.loadVueDataAsync(state.vueData, ({ current, total, percent }) => {
-        updateLoading(
-          `构建合批三维场景`,
-          buildBase + (percent / 100) * buildSpan,
-          `合并渲染批次 ${current} / ${total}`
-        );
+        updateLoading(`构建合批三维场景`, buildBase + (percent / 100) * buildSpan, `合并渲染批次 ${current} / ${total}`);
       });
 
-      updateLoading(`加载完成`, 100, `准备渲染视图...`);
+      sectionMgr.initFromModelBBox(state.vueData.bbox);
+      syncSectionSliders();
+      populateClashDisciplines();
+      measureMgr.clearAll();
+      state.clashes = [];
+      renderClashList();
+
       const elapsed = (performance.now() - tStart).toFixed(0);
       const s = state.vueData.stats;
       const xmlMatched = countXmlMatches();
       setStatus(
-        `已加载 ${vueFile.name} (${state.vueData.header.sourceApp} ${state.vueData.header.version}) · 总耗时 ${elapsed} ms`,
+        `已加载 ${vueFile.name} (${state.vueData.header.sourceApp} ${state.vueData.header.version}) · 耗时 ${elapsed} ms`,
         `对象: ${s.objectCount} | 三角面: ${s.totalTriangles.toLocaleString()} | 绘制批次: ${viewer.drawCallCount}${state.xmlData ? ` | XML匹配: ${xmlMatched}` : ''}`
       );
     } else if (xmlFile && state.vueData) {
       const s = state.vueData.stats;
-      const xmlMatched = countXmlMatches();
       setStatus(
         `已关联属性文件 ${xmlFile.name}`,
-        `对象: ${s.objectCount} | 三角面: ${s.totalTriangles.toLocaleString()} | 绘制批次: ${viewer.drawCallCount} | XML匹配: ${xmlMatched}`
+        `对象: ${s.objectCount} | 三角面: ${s.totalTriangles.toLocaleString()} | 绘制批次: ${viewer.drawCallCount} | XML匹配: ${countXmlMatches()}`
       );
     }
 
-    renderTree();
+    renderLeftPanel();
     renderInspector(state.selectedId);
-    setTimeout(hideLoading, 180);
+    updateLoading(`加载完成`, 100, `就绪`);
+    setTimeout(hideLoading, 160);
   } catch (err) {
     console.error(err);
     hideLoading();
@@ -231,8 +310,134 @@ function getDisplayName(vueObj) {
   return vueObj.uid || `Object #${vueObj.id}`;
 }
 
-function renderTree() {
+function syncSectionSliders() {
+  const b = sectionMgr.bounds;
+  const c = sectionMgr.current;
+  const cfg = [
+    [el.secXMin, el.secXMax, el.secXVal, b[0], b[3], c[0], c[3]],
+    [el.secYMin, el.secYMax, el.secYVal, b[1], b[4], c[1], c[4]],
+    [el.secZMin, el.secZMax, el.secZVal, b[2], b[5], c[2], c[5]],
+  ];
+  for (const [minEl, maxEl, valEl, bMin, bMax, cMin, cMax] of cfg) {
+    minEl.min = maxEl.min = bMin.toFixed(2);
+    minEl.max = maxEl.max = bMax.toFixed(2);
+    minEl.value = cMin.toFixed(2);
+    maxEl.value = cMax.toFixed(2);
+    valEl.textContent = `${cMin.toFixed(2)} ~ ${cMax.toFixed(2)} m`;
+  }
+  el.secEnable.checked = sectionMgr.enabled;
+  el.btnToolSection.classList.toggle('active', sectionMgr.enabled);
+}
+
+function populateClashDisciplines() {
+  if (!state.vueData) return;
+  const opts = ['<option value="__ALL__">全部专业</option>'];
+  for (const d of state.vueData.disciplines) {
+    const label = d.name.startsWith('{') ? 'Grids / Reference' : d.name;
+    opts.push(`<option value="${escapeHtml(d.name)}">${escapeHtml(label)} (${d.objectCount})</option>`);
+  }
+  el.clashDiscA.innerHTML = opts.join('');
+  el.clashDiscB.innerHTML = opts.join('');
+  const names = state.vueData.disciplines.map((d) => d.name);
+  if (names.includes('Piping')) el.clashDiscA.value = 'Piping';
+  if (names.includes('Structure')) el.clashDiscB.value = 'Structure';
+}
+
+function renderClashList() {
+  if (state.clashes.length === 0) {
+    el.clashSummary.classList.add('hidden');
+    el.clashList.innerHTML = '<div class="empty-hint">未检测到碰撞，或尚未运行检查</div>';
+    return;
+  }
+  el.clashSummary.classList.remove('hidden');
+  el.clashSummary.textContent = `共检出 ${state.clashes.length} 处冲突（点击列表项自动定位并红/绿双色高亮）`;
+  el.clashList.innerHTML = '';
+  for (const c of state.clashes) {
+    const card = document.createElement('div');
+    card.className = 'review-card';
+    card.innerHTML = `
+      <div class="review-card-head">
+        <span>Clash #${c.id} · ${c.type} (${c.valueMm} mm)</span>
+        <span class="status-pill" data-status="${c.status}">${c.status}</span>
+      </div>
+      <div class="review-card-sub">
+        <div style="color:#fca5a5">A: ${escapeHtml(c.nameA)} [${escapeHtml(c.discA)}]</div>
+        <div style="color:#86efac">B: ${escapeHtml(c.nameB)} [${escapeHtml(c.discB)}]</div>
+        <div class="mono">位置: ${c.center[0].toFixed(2)}, ${c.center[1].toFixed(2)}, ${c.center[2].toFixed(2)} m</div>
+      </div>
+    `;
+    card.addEventListener('click', () => {
+      viewer.highlightClash(c.objAId, c.objBId, true);
+    });
+    el.clashList.appendChild(card);
+  }
+}
+
+function renderMeasureList(list) {
+  if (!list || list.length === 0) {
+    el.measureList.innerHTML = '<div class="empty-hint">暂无测量记录</div>';
+    return;
+  }
+  el.measureList.innerHTML = '';
+  for (const m of list) {
+    const card = document.createElement('div');
+    card.className = 'review-card';
+    const body =
+      m.type === 'distance'
+        ? `<div class="review-card-head"><span>测距 #${m.id}: ${m.dist.toFixed(3)} m</span><button class="btn sm del-m">删除</button></div>
+           <div class="review-card-sub mono">ΔX:${m.dx.toFixed(3)}  ΔY:${m.dy.toFixed(3)}  ΔZ:${m.dz.toFixed(3)} m</div>`
+        : `<div class="review-card-head"><span>坐标 #${m.id}</span><button class="btn sm del-m">删除</button></div>
+           <div class="review-card-sub mono">E:${m.p1.spPoint[0].toFixed(3)}  N:${m.p1.spPoint[1].toFixed(3)}  EL:${m.p1.spPoint[2].toFixed(3)} m</div>`;
+    card.innerHTML = body;
+    card.querySelector('.del-m').addEventListener('click', (e) => {
+      e.stopPropagation();
+      measureMgr.removeMeasurement(m.id);
+    });
+    el.measureList.appendChild(card);
+  }
+}
+
+function renderViewpointList(list) {
+  if (!list || list.length === 0) {
+    el.vpList.innerHTML = '<div class="empty-hint">暂无保存的视点或审查批注</div>';
+    return;
+  }
+  el.vpList.innerHTML = '';
+  for (const vp of list) {
+    const card = document.createElement('div');
+    card.className = 'review-card';
+    card.innerHTML = `
+      ${vp.thumbnail ? `<img class="vp-thumb" src="${vp.thumbnail}" alt="${escapeHtml(vp.title)}" />` : ''}
+      <div class="review-card-head">
+        <span>${vp.pinWorld ? '📌 ' : '📷 '}${escapeHtml(vp.title)}</span>
+        <span class="status-pill st-btn" data-status="${vp.status}" title="点击切换状态">${vp.status}</span>
+      </div>
+      ${vp.note ? `<div class="review-card-sub">${escapeHtml(vp.note)}</div>` : ''}
+      <div class="tool-row" style="margin-top:6px;">
+        <span class="review-card-sub mono">${vp.createdAt || ''}</span>
+        <button class="btn sm del-vp">删除</button>
+      </div>
+    `;
+    card.addEventListener('click', () => {
+      vpMgr.activateViewpoint(vp.id);
+      syncSectionSliders();
+    });
+    card.querySelector('.st-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      vpMgr.cycleStatus(vp.id);
+    });
+    card.querySelector('.del-vp').addEventListener('click', (e) => {
+      e.stopPropagation();
+      vpMgr.deleteViewpoint(vp.id);
+    });
+    el.vpList.appendChild(card);
+  }
+}
+
+function renderLeftPanel() {
   el.treeContent.innerHTML = '';
+  el.leftSearchWrap.classList.toggle('hidden', state.leftTab === 'sets');
+
   if (!state.vueData) {
     el.treeContent.innerHTML = '<div class="empty-hint">请加载 .vue（及可选 .xml）文件</div>';
     return;
@@ -240,11 +445,14 @@ function renderTree() {
 
   const q = state.searchQuery.trim().toLowerCase();
 
-  if (state.activeTab === 'disciplines') {
+  if (state.leftTab === 'sets') {
+    renderFindAndSetsPanel();
+    return;
+  }
+
+  if (state.leftTab === 'disciplines') {
     const groups = new Map();
-    for (const d of state.vueData.disciplines) {
-      groups.set(d.name, []);
-    }
+    for (const d of state.vueData.disciplines) groups.set(d.name, []);
     for (const obj of state.vueData.objects) {
       const name = getDisplayName(obj);
       const xmlRec = getXmlRecordForVueObj(obj);
@@ -265,11 +473,9 @@ function renderTree() {
       const summary = document.createElement('summary');
       const cb = document.createElement('input');
       cb.type = 'checkbox';
-      cb.checked = true;
+      cb.checked = !viewer.disciplineHidden.has(discName);
       cb.addEventListener('click', (e) => e.stopPropagation());
-      cb.addEventListener('change', () => {
-        viewer.setDisciplineVisible(discName, cb.checked);
-      });
+      cb.addEventListener('change', () => viewer.setDisciplineVisible(discName, cb.checked));
 
       const label = document.createElement('span');
       label.className = 'group-label';
@@ -320,8 +526,7 @@ function renderTree() {
         list.appendChild(frag);
         if (rendered < objs.length) {
           const moreBtn = document.createElement('button');
-          moreBtn.className = 'btn load-more-btn';
-          moreBtn.style.width = '100%';
+          moreBtn.className = 'btn load-more-btn full';
           moreBtn.style.marginTop = '4px';
           moreBtn.textContent = `加载更多（剩余 ${objs.length - rendered} 项）`;
           moreBtn.addEventListener('click', appendChunk);
@@ -335,17 +540,15 @@ function renderTree() {
     }
   } else {
     if (!state.xmlData) {
-      el.treeContent.innerHTML = '<div class="empty-hint">未加载配套 .xml 文件，可拖入 U01.xml 以查看工厂层级树与工程属性</div>';
+      el.treeContent.innerHTML = '<div class="empty-hint">未加载配套 .xml 文件，可拖入 .xml 以查看工厂层级树</div>';
       return;
     }
-
     const frag = document.createDocumentFragment();
     const renderNode = (node, depth = 0) => {
       const vueObj =
         state.vueByUid.get(node.normalizedUid) ||
         state.vueByUid.get(node.normalizedUid.toLowerCase()) ||
         null;
-
       const hasKids = node.children && node.children.length > 0;
       const matchesSelf =
         !q ||
@@ -353,14 +556,13 @@ function renderTree() {
         node.type.toLowerCase().includes(q) ||
         node.normalizedUid.toLowerCase().includes(q);
 
-      let childNodes = [];
+      const childNodes = [];
       if (hasKids) {
         for (const ch of node.children) {
-          const elChild = renderNode(ch, depth + 1);
-          if (elChild) childNodes.push(elChild);
+          const c = renderNode(ch, depth + 1);
+          if (c) childNodes.push(c);
         }
       }
-
       if (q && !matchesSelf && childNodes.length === 0) return null;
       if (!vueObj && childNodes.length === 0 && !q) return null;
 
@@ -370,11 +572,7 @@ function renderTree() {
         det.open = Boolean(q) || depth < 1;
         const sum = document.createElement('summary');
         sum.innerHTML = `<span class="group-label">${escapeHtml(node.name)}</span><span class="type-tag">${escapeHtml(node.type.replace(/^P3D/, ''))}</span>`;
-        if (vueObj) {
-          sum.addEventListener('click', () => {
-            viewer.selectObject(vueObj.id);
-          });
-        }
+        if (vueObj) sum.addEventListener('click', () => viewer.selectObject(vueObj.id));
         det.appendChild(sum);
         const box = document.createElement('div');
         box.className = 'tree-list';
@@ -398,13 +596,103 @@ function renderTree() {
       }
       return item;
     };
-
     for (const root of state.xmlData.roots) {
       const domNode = renderNode(root, 0);
       if (domNode) frag.appendChild(domNode);
     }
     el.treeContent.appendChild(frag);
   }
+}
+
+function renderFindAndSetsPanel() {
+  const discOpts = ['<option value="__ALL__">全部专业</option>'];
+  for (const d of state.vueData.disciplines) {
+    discOpts.push(`<option value="${escapeHtml(d.name)}">${escapeHtml(d.name.startsWith('{') ? 'Grids / Reference' : d.name)}</option>`);
+  }
+
+  el.treeContent.innerHTML = `
+    <div class="tool-section">
+      <div class="field-row"><label>专业</label><select id="findDisc" class="select full">${discOpts.join('')}</select></div>
+      <div class="field-row"><label>属性关键词</label><input id="findKw" class="input full" placeholder="如 Flange / ASTM / Pipe" /></div>
+      <div class="btn-row">
+        <button id="btnFindHl" class="btn primary full">查询并高亮</button>
+        <button id="btnFindIso" class="btn full">孤立结果</button>
+      </div>
+      <div class="btn-row" style="margin-top:6px;">
+        <button id="btnSaveSet" class="btn full">保存为选择集</button>
+      </div>
+      <div id="findResultHint" class="hint-text">支持跨名称、SP3D类型与材料描述组合查询。</div>
+    </div>
+    <div id="setsList" class="card-list"></div>
+  `;
+
+  const runQuery = () => {
+    const disc = document.getElementById('findDisc').value;
+    const kw = document.getElementById('findKw').value.trim().toLowerCase();
+    const ids = [];
+    for (const obj of state.vueData.objects) {
+      if (disc !== '__ALL__' && obj.discipline !== disc) continue;
+      if (kw) {
+        const rec = getXmlRecordForVueObj(obj);
+        const matDesc = rec?.interfaces?.ISpecifiedMatlItem?.ShortMaterialDescription || '';
+        const catPart = rec?.interfaces?.IPartOcc?.CatalogPartNumber || '';
+        const hay = `${getDisplayName(obj)} ${obj.uid} ${rec?.type || ''} ${matDesc} ${catPart}`.toLowerCase();
+        if (!hay.includes(kw)) continue;
+      }
+      ids.push(obj.id);
+    }
+    document.getElementById('findResultHint').textContent = `匹配到 ${ids.length} 个构件`;
+    return { ids, disc, kw };
+  };
+
+  document.getElementById('btnFindHl').addEventListener('click', () => {
+    const { ids } = runQuery();
+    if (ids.length > 0) viewer.highlightMultiple(ids);
+  });
+  document.getElementById('btnFindIso').addEventListener('click', () => {
+    const { ids } = runQuery();
+    if (ids.length > 0) viewer.isolateObjects(new Set(ids));
+  });
+  document.getElementById('btnSaveSet').addEventListener('click', () => {
+    const { ids, disc, kw } = runQuery();
+    if (ids.length === 0) return;
+    const name = kw ? `${disc === '__ALL__' ? '全部' : disc}:${kw}` : `${disc === '__ALL__' ? '全部构件' : disc}`;
+    state.selectionSets.push({ id: Date.now(), name, ids });
+    renderSetsList();
+  });
+
+  const renderSetsList = () => {
+    const box = document.getElementById('setsList');
+    if (!box) return;
+    if (state.selectionSets.length === 0) {
+      box.innerHTML = '<div class="empty-hint">暂无已保存的选择集</div>';
+      return;
+    }
+    box.innerHTML = '';
+    for (const s of state.selectionSets) {
+      const card = document.createElement('div');
+      card.className = 'review-card';
+      card.innerHTML = `
+        <div class="review-card-head">
+          <span>${escapeHtml(s.name)}</span>
+          <span class="badge">${s.ids.length}</span>
+        </div>
+        <div class="btn-row" style="margin-top:6px;">
+          <button class="btn sm full s-hl">高亮</button>
+          <button class="btn sm full s-iso">孤立</button>
+          <button class="btn sm s-del">删</button>
+        </div>
+      `;
+      card.querySelector('.s-hl').addEventListener('click', () => viewer.highlightMultiple(s.ids));
+      card.querySelector('.s-iso').addEventListener('click', () => viewer.isolateObjects(new Set(s.ids)));
+      card.querySelector('.s-del').addEventListener('click', () => {
+        state.selectionSets = state.selectionSets.filter((x) => x.id !== s.id);
+        renderSetsList();
+      });
+      box.appendChild(card);
+    }
+  };
+  renderSetsList();
 }
 
 function highlightTreeSelection(id) {
@@ -432,9 +720,8 @@ function renderInspector(id) {
         <div class="prop-row"><span>文件版本</span><span>${escapeHtml(state.vueData.header.version)}</span></div>
         <div class="prop-row"><span>对象总数</span><span>${s.objectCount}</span></div>
         <div class="prop-row"><span>三角面数</span><span>${s.totalTriangles.toLocaleString()}</span></div>
-        <div class="prop-row"><span>线段数</span><span>${s.totalLineSegments}</span></div>
-        <div class="prop-row"><span>材质数</span><span>${s.materialCount}</span></div>
         <div class="prop-row"><span>绘制批次</span><span>${viewer.drawCallCount}</span></div>
+        <div class="prop-row"><span>材质数</span><span>${s.materialCount}</span></div>
         <div class="prop-row"><span>范围 X (m)</span><span>${bb[0].toFixed(2)} ~ ${bb[3].toFixed(2)}</span></div>
         <div class="prop-row"><span>范围 Y (m)</span><span>${bb[1].toFixed(2)} ~ ${bb[4].toFixed(2)}</span></div>
         <div class="prop-row"><span>范围 Z (m)</span><span>${bb[2].toFixed(2)} ~ ${bb[5].toFixed(2)}</span></div>
@@ -444,7 +731,6 @@ function renderInspector(id) {
           ? `<div class="prop-section">
               <div class="prop-title">XML 文档信息</div>
               <div class="prop-row"><span>文档名称</span><span>${escapeHtml(state.xmlData.meta.DocName || '-')}</span></div>
-              <div class="prop-row"><span>Schema 版本</span><span>${escapeHtml(state.xmlData.meta.SchemaVersion || '-')}</span></div>
               <div class="prop-row"><span>XML 对象数</span><span>${state.xmlData.stats.totalObjects}</span></div>
               <div class="prop-row"><span>关联关系数</span><span>${state.xmlData.stats.totalRelations}</span></div>
             </div>`
@@ -458,26 +744,22 @@ function renderInspector(id) {
   const xmlRec = getXmlRecordForVueObj(obj);
   const [r, g, b] = obj.material.diffuse.map((v) => Math.round(v * 255));
   const bb = obj.bbox;
-  const dx = (bb[3] - bb[0]).toFixed(3);
-  const dy = (bb[4] - bb[1]).toFixed(3);
-  const dz = (bb[5] - bb[2]).toFixed(3);
 
   let html = `
     <div class="prop-section">
       <div class="prop-title">基本信息</div>
       <div class="prop-row"><span>名称</span><span>${escapeHtml(getDisplayName(obj))}</span></div>
-      <div class="prop-row"><span>专业 (Discipline)</span><span>${escapeHtml(obj.discipline)}</span></div>
+      <div class="prop-row"><span>专业</span><span>${escapeHtml(obj.discipline)}</span></div>
       ${xmlRec ? `<div class="prop-row"><span>SP3D 类型</span><span>${escapeHtml(xmlRec.type)}</span></div>` : ''}
       <div class="prop-row"><span>UID</span><span class="mono">${escapeHtml(obj.uid)}</span></div>
     </div>
     <div class="prop-section">
       <div class="prop-title">几何与材质</div>
-      <div class="prop-row"><span>几何类型码</span><span>${obj.geomType}</span></div>
       <div class="prop-row"><span>三角面 / 线段</span><span>${obj.triangleCount.toLocaleString()} / ${obj.lineCount}</span></div>
-      <div class="prop-row"><span>尺寸 (m)</span><span>${dx} × ${dy} × ${dz}</span></div>
+      <div class="prop-row"><span>尺寸 (m)</span><span>${(bb[3]-bb[0]).toFixed(3)} × ${(bb[4]-bb[1]).toFixed(3)} × ${(bb[5]-bb[2]).toFixed(3)}</span></div>
       <div class="prop-row"><span>包围盒 Min</span><span class="mono">${bb[0].toFixed(2)}, ${bb[1].toFixed(2)}, ${bb[2].toFixed(2)}</span></div>
       <div class="prop-row"><span>包围盒 Max</span><span class="mono">${bb[3].toFixed(2)}, ${bb[4].toFixed(2)}, ${bb[5].toFixed(2)}</span></div>
-      <div class="prop-row"><span>颜色 / 不透明度</span><span><i class="swatch inline" style="background:rgb(${r},${g},${b})"></i> rgb(${r},${g},${b}) · ${(obj.material.opacity * 100).toFixed(0)}%</span></div>
+      <div class="prop-row"><span>材质颜色</span><span><i class="swatch inline" style="background:rgb(${r},${g},${b})"></i> rgb(${r},${g},${b})</span></div>
     </div>
   `;
 
@@ -492,8 +774,16 @@ function renderInspector(id) {
       html += '</div>';
     }
   }
-
   el.inspectorContent.innerHTML = html;
+}
+
+function downloadFile(filename, content, mime = 'text/plain;charset=utf-8') {
+  const blob = new Blob([content], { type: mime });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
 function escapeHtml(str) {
@@ -510,32 +800,151 @@ el.fileInput.addEventListener('change', (e) => {
   e.target.value = '';
 });
 
+el.navMode.addEventListener('change', (e) => {
+  viewer.setNavMode(e.target.value);
+  el.walkHint.classList.toggle('hidden', e.target.value !== 'walk');
+});
+el.projMode.addEventListener('change', (e) => viewer.setProjection(e.target.value));
 el.btnFitAll.addEventListener('click', () => viewer.fitToModel());
 el.btnFitSel.addEventListener('click', () => viewer.fitToSelected());
+el.viewButtons.forEach((b) => b.addEventListener('click', () => viewer.setStandardView(b.dataset.view)));
+
+el.renderMode.addEventListener('change', (e) => viewer.applyRenderMode(e.target.value));
+el.btnDiscColor.addEventListener('click', () => {
+  state.discColorOverride = !state.discColorOverride;
+  el.btnDiscColor.classList.toggle('active', state.discColorOverride);
+  if (state.discColorOverride) viewer.applyDisciplinePalette();
+  else viewer.resetOriginalColors();
+});
+
 el.btnIsolate.addEventListener('click', () => viewer.isolateSelected());
 el.btnHide.addEventListener('click', () => viewer.hideSelected());
 el.btnShowAll.addEventListener('click', () => {
   viewer.showAll();
   el.treeContent.querySelectorAll('input[type="checkbox"]').forEach((c) => (c.checked = true));
 });
-el.renderMode.addEventListener('change', (e) => viewer.applyRenderMode(e.target.value));
 
-el.viewButtons.forEach((btn) => {
-  btn.addEventListener('click', () => viewer.setStandardView(btn.dataset.view));
+el.btnToolSection.addEventListener('click', () => {
+  switchRightTab('section');
+  sectionMgr.setEnabled(!sectionMgr.enabled);
+  syncSectionSliders();
+});
+el.btnToolMeasure.addEventListener('click', () => {
+  switchRightTab('measure');
+  setActiveTool(measureMgr.mode === 'distance' ? 'none' : 'distance');
+});
+el.btnToolCoords.addEventListener('click', () => {
+  switchRightTab('measure');
+  setActiveTool(measureMgr.mode === 'coords' ? 'none' : 'coords');
+});
+el.btnToolPin.addEventListener('click', () => {
+  switchRightTab('viewpoints');
+  setActiveTool(vpMgr.pinMode ? 'none' : 'pin');
+});
+el.btnSnapshot.addEventListener('click', () => {
+  const url = viewer.captureSnapshotDataUrl();
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `ViewVue_Snapshot_${Date.now()}.png`;
+  a.click();
 });
 
-el.tabButtons.forEach((btn) => {
-  btn.addEventListener('click', () => {
-    el.tabButtons.forEach((b) => b.classList.remove('active'));
-    btn.classList.add('active');
-    state.activeTab = btn.dataset.tab;
-    renderTree();
+el.secEnable.addEventListener('change', () => {
+  sectionMgr.setEnabled(el.secEnable.checked);
+  el.btnToolSection.classList.toggle('active', sectionMgr.enabled);
+});
+el.secShowBox.addEventListener('change', () => sectionMgr.setShowBox(el.secShowBox.checked));
+el.secReset.addEventListener('click', () => {
+  sectionMgr.reset();
+  syncSectionSliders();
+});
+const bindSecAxis = (axis, minEl, maxEl, valEl) => {
+  const onSlide = () => {
+    const lo = parseFloat(minEl.value);
+    const hi = parseFloat(maxEl.value);
+    sectionMgr.setRange(axis, Math.min(lo, hi), Math.max(lo, hi));
+    valEl.textContent = `${Math.min(lo, hi).toFixed(2)} ~ ${Math.max(lo, hi).toFixed(2)} m`;
+  };
+  minEl.addEventListener('input', onSlide);
+  maxEl.addEventListener('input', onSlide);
+};
+bindSecAxis('x', el.secXMin, el.secXMax, el.secXVal);
+bindSecAxis('y', el.secYMin, el.secYMax, el.secYVal);
+bindSecAxis('z', el.secZMin, el.secZMax, el.secZVal);
+
+el.mBtnDist.addEventListener('click', () => setActiveTool(measureMgr.mode === 'distance' ? 'none' : 'distance'));
+el.mBtnCoord.addEventListener('click', () => setActiveTool(measureMgr.mode === 'coords' ? 'none' : 'coords'));
+el.mBtnClear.addEventListener('click', () => measureMgr.clearAll());
+
+el.btnRunClash.addEventListener('click', () => {
+  if (!state.vueData) return;
+  state.clashes = runClashDetection(state.vueData, {
+    disciplineA: el.clashDiscA.value,
+    disciplineB: el.clashDiscB.value,
+    mode: el.clashMode.value,
+    toleranceMm: parseFloat(el.clashTol.value) || 0,
+    getDisplayName,
   });
+  renderClashList();
+});
+el.btnClearClash.addEventListener('click', () => viewer.clearClashHighlight());
+el.btnExportClash.addEventListener('click', () => {
+  if (state.clashes.length === 0) return;
+  downloadFile(`ViewVue_Clashes_${Date.now()}.csv`, exportClashesToCsv(state.clashes), 'text/csv;charset=utf-8');
 });
 
+el.btnSaveVp.addEventListener('click', () => {
+  const title = el.vpTitle.value.trim() || `视点 #${vpMgr.viewpoints.length + 1}`;
+  vpMgr.saveCurrentViewpoint(title, el.vpNote.value.trim(), null);
+  el.vpTitle.value = '';
+  el.vpNote.value = '';
+});
+el.btnPlacePin.addEventListener('click', () => setActiveTool(vpMgr.pinMode ? 'none' : 'pin'));
+el.btnExportVp.addEventListener('click', () => {
+  downloadFile(`ViewVue_Review_${Date.now()}.json`, vpMgr.exportJson(), 'application/json');
+});
+el.btnImportVp.addEventListener('click', () => el.importJsonInput.click());
+el.importJsonInput.addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const count = vpMgr.importJson(await file.text());
+    setStatus(`已导入 ${count} 条视点与批注`);
+  } catch (err) {
+    setStatus(`导入失败: ${err.message}`);
+  }
+  e.target.value = '';
+});
+
+el.leftTabBtns.forEach((b) =>
+  b.addEventListener('click', () => {
+    el.leftTabBtns.forEach((x) => x.classList.remove('active'));
+    b.classList.add('active');
+    state.leftTab = b.dataset.leftTab;
+    renderLeftPanel();
+  })
+);
+el.rightTabBtns.forEach((b) =>
+  b.addEventListener('click', () => switchRightTab(b.dataset.rightTab))
+);
 el.searchInput.addEventListener('input', (e) => {
   state.searchQuery = e.target.value;
-  renderTree();
+  renderLeftPanel();
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+  if (e.key === 'Escape') {
+    setActiveTool('none');
+    viewer.clearClashHighlight();
+    viewer.selectObject(null);
+  } else if (e.key.toLowerCase() === 'f') {
+    viewer.fitToModel();
+  } else if (e.key.toLowerCase() === 'h') {
+    viewer.hideSelected();
+  } else if (e.key.toLowerCase() === 'i') {
+    viewer.isolateSelected();
+  }
 });
 
 window.addEventListener('dragover', (e) => {
@@ -543,9 +952,7 @@ window.addEventListener('dragover', (e) => {
   el.dropOverlay.classList.remove('hidden');
 });
 window.addEventListener('dragleave', (e) => {
-  if (e.relatedTarget === null && state.vueData) {
-    el.dropOverlay.classList.add('hidden');
-  }
+  if (e.relatedTarget === null && state.vueData) el.dropOverlay.classList.add('hidden');
 });
 window.addEventListener('drop', (e) => {
   e.preventDefault();
