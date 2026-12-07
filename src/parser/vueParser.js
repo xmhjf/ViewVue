@@ -12,9 +12,11 @@
  *  -  32: Surface of revolution (circle, arc, polyline, or complex curve around axis)
  *  -  33: Ruled surface (loft between two cross-section curves)
  *  -  23: Cone / Frustum
- *  -  30: Torus
+ *  -  29: Sphere
+ *  -  30: Torus (full & trimmed elbow)
  *  -   4: Standalone polygon / polyline
  *  -  15: Standalone circle / ellipse
+ *  -  16: Standalone arc
  *  -   3: Standalone line segment (e.g. structural grids)
  *  -  40: Point marker
  */
@@ -134,6 +136,9 @@ function readVec3(view, offset) {
   ];
 }
 
+/**
+ * Sample any supported curve type into an array of 3D points.
+ */
 function sampleCurve(view, base, relOffset, curveType, segments = CURVE_SEGMENTS) {
   const pos = base + relOffset;
   if (pos < 0 || pos >= view.byteLength) return [];
@@ -181,7 +186,9 @@ function sampleCurve(view, base, relOffset, curveType, segments = CURVE_SEGMENTS
     let sweepAngle = Math.PI * 2;
     if (curveType === 16) {
       startAngle = view.getFloat64(pos + 80, true);
-      sweepAngle = view.getFloat64(pos + 88, true);
+      const endAngle = view.getFloat64(pos + 88, true);
+      sweepAngle = endAngle - startAngle;
+      if (sweepAngle <= 1e-9) sweepAngle += Math.PI * 2;
     }
 
     const steps = Math.max(4, Math.round((Math.abs(sweepAngle) / (Math.PI * 2)) * segments));
@@ -267,6 +274,10 @@ function chainCurveSegments(segList) {
   return chain;
 }
 
+/**
+ * Simple robust 2D ear-clipping triangulation for a planar 3D polygon.
+ * Optional `desiredNormalDir` (world space) ensures outward-facing winding & normal.
+ */
 function triangulatePlanarPolygon(pts, outPos, outNorm, mat, desiredNormalDir = null) {
   const clean = [];
   for (let i = 0; i < pts.length; i++) {
@@ -444,6 +455,8 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
   }
 
   if (pType === 31) {
+    // Extruded Surface / Solid:
+    // +0x00 extrudeVec (3d), +0x1c flags (bit 0x10000 = solid/capped), +0x20 (curve_rel, curve_type)
     if (dp + 0x28 > view.byteLength) return;
     const extVec = readVec3(view, dp);
     const flags = view.getUint32(dp + 0x1c, true);
@@ -464,6 +477,7 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
       }
     }
 
+    // Generate solid end caps (fixes hollow flanges, nozzles, cylinders, and capped prisms)
     const isClosedProfile = cType === 15 || (pts.length >= 3 && ptDistSq(pts[0], pts[pts.length - 1]) < 1e-4);
     if (isCapped && isClosedProfile && pts.length >= 3) {
       const worldDir = extLen > 1e-9 ? vecNorm(transformDir(extVec, mat)) : null;
@@ -547,42 +561,89 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
     const r0 = vecLen(baseRadVec);
     if (r0 < 1e-12 || Math.abs(sinH) < 1e-9) return;
 
-    let height = r0;
-    if (numB >= 2) {
-      const b1Pos = base + blRel + 12;
-      if (b1Pos + 8 <= view.byteLength) {
-        const lRel = view.getUint32(b1Pos, true);
-        const lPos = base + lRel;
-        if (lPos + 8 <= view.byteLength) {
-          const cRel = view.getUint32(lPos, true);
-          const cType = view.getUint32(lPos + 4, true);
-          const cPts = sampleCurve(view, base, cRel, cType, 8);
-          if (cPts.length > 0) {
-            const hProj = vecDot(vecSub(cPts[0], baseCenter), axis);
-            if (Math.abs(hProj) > 1e-6) height = hProj;
+    const uDir = vecNorm(baseRadVec);
+    const vDir = vecNorm(vecCross(axis, uDir));
+
+    let hMin = Infinity;
+    let hMax = -Infinity;
+    const angles = [];
+
+    const maxLoops = Math.min(numB, 32);
+    for (let bi = 0; bi < maxLoops; bi++) {
+      const bPos = base + blRel + bi * 12;
+      if (bPos + 8 > view.byteLength) break;
+      const lRel = view.getUint32(bPos, true);
+      const numCurves = view.getUint32(bPos + 4, true);
+      const lPos = base + lRel;
+      if (numCurves === 0 || numCurves > 1000 || lPos + numCurves * 8 > view.byteLength) continue;
+
+      for (let ci = 0; ci < numCurves; ci++) {
+        const cRel = view.getUint32(lPos + ci * 8, true);
+        const cType = view.getUint32(lPos + ci * 8 + 4, true);
+        const cPts = sampleCurve(view, base, cRel, cType, 16);
+        for (let k = 0; k < cPts.length; k++) {
+          const rel = vecSub(cPts[k], baseCenter);
+          const hProj = vecDot(rel, axis);
+          if (hProj < hMin) hMin = hProj;
+          if (hProj > hMax) hMax = hProj;
+          if (numB === 1) {
+            const u = vecDot(rel, uDir);
+            const v = vecDot(rel, vDir);
+            if (u * u + v * v > 1e-10) {
+              let a = Math.atan2(v, u);
+              if (a < 0) a += Math.PI * 2;
+              angles.push(a);
+            }
           }
         }
       }
     }
 
-    const r1 = Math.max(0, r0 + height * (cosH / sinH));
-    const uDir = vecNorm(baseRadVec);
-    const vDir = vecNorm(vecCross(axis, uDir));
-    const topCenter = vecAdd(baseCenter, vecScale(axis, height));
+    if (!Number.isFinite(hMin) || !Number.isFinite(hMax) || hMax - hMin < 1e-6) {
+      hMin = 0;
+      hMax = r0;
+    }
 
-    const segs = CURVE_SEGMENTS;
+    let thetaStart = 0;
+    let thetaSweep = Math.PI * 2;
+    if (numB === 1 && angles.length >= 3) {
+      angles.sort((a, b) => a - b);
+      let maxGap = 0;
+      let gapIdx = -1;
+      for (let i = 0; i < angles.length; i++) {
+        const next = i + 1 < angles.length ? angles[i + 1] : angles[0] + Math.PI * 2;
+        const gap = next - angles[i];
+        if (gap > maxGap) {
+          maxGap = gap;
+          gapIdx = i;
+        }
+      }
+      if (maxGap > 0.35 && gapIdx >= 0) {
+        thetaStart = (gapIdx + 1 < angles.length) ? angles[gapIdx + 1] : angles[0];
+        thetaSweep = Math.PI * 2 - maxGap;
+      }
+    }
+
+    const rMin = Math.max(0, r0 + hMin * (cosH / sinH));
+    const rMax = Math.max(0, r0 + hMax * (cosH / sinH));
+    const botCenter = vecAdd(baseCenter, vecScale(axis, hMin));
+    const topCenter = vecAdd(baseCenter, vecScale(axis, hMax));
+
+    const segs = Math.max(4, Math.round((thetaSweep / (Math.PI * 2)) * CURVE_SEGMENTS));
     const ring0 = [];
     const ring1 = [];
     for (let i = 0; i <= segs; i++) {
-      const a = (Math.PI * 2 * i) / segs;
+      const a = thetaStart + (thetaSweep * i) / segs;
       const ca = Math.cos(a), sa = Math.sin(a);
       const radial = [uDir[0] * ca + vDir[0] * sa, uDir[1] * ca + vDir[1] * sa, uDir[2] * ca + vDir[2] * sa];
-      ring0.push(transformPoint(vecAdd(baseCenter, vecScale(radial, r0)), mat));
-      ring1.push(transformPoint(vecAdd(topCenter, vecScale(radial, r1)), mat));
+      ring0.push(transformPoint(vecAdd(botCenter, vecScale(radial, rMin)), mat));
+      ring1.push(transformPoint(vecAdd(topCenter, vecScale(radial, rMax)), mat));
     }
     for (let i = 0; i < segs; i++) {
-      if (r1 < 1e-7) {
+      if (rMax < 1e-7) {
         pushTri(ring0[i], ring0[i + 1], ring1[i], null, outPos, outNorm);
+      } else if (rMin < 1e-7) {
+        pushTri(ring0[i], ring1[i + 1], ring1[i], null, outPos, outNorm);
       } else {
         pushQuad(ring0[i], ring0[i + 1], ring1[i + 1], ring1[i], outPos, outNorm);
       }
@@ -600,9 +661,47 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
     const minorR = view.getFloat64(dp + 80, true);
     if (majorR <= 0 || minorR <= 0) return;
 
+    let phiStart = 0;
+    let phiSweep = Math.PI * 2;
+    if (dp + 0x60 <= view.byteLength) {
+      const blRel = view.getUint32(dp + 0x58, true);
+      const numB = view.getUint32(dp + 0x5c, true);
+      if (numB >= 2 && blRel > 0 && base + blRel + 24 <= view.byteLength) {
+        const loopAngles = [];
+        for (let bi = 0; bi < 2; bi++) {
+          const bPos = base + blRel + bi * 12;
+          const lRel = view.getUint32(bPos, true);
+          const lPos = base + lRel;
+          if (lPos + 8 <= view.byteLength) {
+            const cRel = view.getUint32(lPos, true);
+            const cType = view.getUint32(lPos + 4, true);
+            if (cType === 15 || cType === 16) {
+              const cCenter = readVec3(view, base + cRel);
+              const rel = vecSub(cCenter, center);
+              let a = Math.atan2(vecDot(rel, vDir), vecDot(rel, uDir));
+              if (a < 0) a += Math.PI * 2;
+              loopAngles.push(a);
+            }
+          }
+        }
+        if (loopAngles.length === 2) {
+          let diff = loopAngles[1] - loopAngles[0];
+          if (diff <= 1e-6) diff += Math.PI * 2;
+          if (diff > Math.PI + 1e-4) {
+            phiStart = loopAngles[1];
+            phiSweep = Math.PI * 2 - diff;
+          } else {
+            phiStart = loopAngles[0];
+            phiSweep = diff;
+          }
+        }
+      }
+    }
+
+    const majorSegs = Math.max(4, Math.round((phiSweep / (Math.PI * 2)) * TORUS_MAJOR_SEGMENTS));
     const rings = [];
-    for (let i = 0; i <= TORUS_MAJOR_SEGMENTS; i++) {
-      const phi = (Math.PI * 2 * i) / TORUS_MAJOR_SEGMENTS;
+    for (let i = 0; i <= majorSegs; i++) {
+      const phi = phiStart + (phiSweep * i) / majorSegs;
       const cp = Math.cos(phi), sp = Math.sin(phi);
       const radial = [uDir[0] * cp + vDir[0] * sp, uDir[1] * cp + vDir[1] * sp, uDir[2] * cp + vDir[2] * sp];
       const ringCenter = vecAdd(center, vecScale(radial, majorR));
@@ -620,8 +719,40 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
       }
       rings.push(ring);
     }
-    for (let i = 0; i < TORUS_MAJOR_SEGMENTS; i++) {
+    for (let i = 0; i < majorSegs; i++) {
       for (let j = 0; j < TORUS_MINOR_SEGMENTS; j++) {
+        pushQuad(rings[i][j], rings[i + 1][j], rings[i + 1][j + 1], rings[i][j + 1], outPos, outNorm);
+      }
+    }
+    return;
+  }
+
+  if (pType === 29) {
+    // Sphere primitive: +0x00 center (3d), +0x48 radius (f64)
+    if (dp + 0x50 > view.byteLength) return;
+    const center = readVec3(view, dp);
+    const radius = view.getFloat64(dp + 0x48, true);
+    if (!Number.isFinite(radius) || radius <= 1e-9 || radius > 1e6) return;
+    const latSegs = 8;
+    const lonSegs = 12;
+    const rings = [];
+    for (let i = 0; i <= latSegs; i++) {
+      const phi = (Math.PI * i) / latSegs;
+      const sp = Math.sin(phi), cp = Math.cos(phi);
+      const ring = [];
+      for (let j = 0; j <= lonSegs; j++) {
+        const theta = (Math.PI * 2 * j) / lonSegs;
+        const pt = [
+          center[0] + radius * sp * Math.cos(theta),
+          center[1] + radius * sp * Math.sin(theta),
+          center[2] + radius * cp,
+        ];
+        ring.push(transformPoint(pt, mat));
+      }
+      rings.push(ring);
+    }
+    for (let i = 0; i < latSegs; i++) {
+      for (let j = 0; j < lonSegs; j++) {
         pushQuad(rings[i][j], rings[i + 1][j], rings[i + 1][j + 1], rings[i][j + 1], outPos, outNorm);
       }
     }
@@ -644,6 +775,16 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
     const pts = sampleCurve(view, base, dp - base, 15);
     if (pts.length >= 3) {
       triangulatePlanarPolygon(pts, outPos, outNorm, mat);
+    }
+    return;
+  }
+
+  if (pType === 16) {
+    const pts = sampleCurve(view, base, dp - base, 16);
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = transformPoint(pts[i], mat);
+      const b = transformPoint(pts[i + 1], mat);
+      outLines.push(a[0], a[1], a[2], b[0], b[1], b[2]);
     }
     return;
   }
@@ -686,6 +827,9 @@ function parse230Block(view, base, blkPos, objEnd, outPos, outNorm, outLines, pr
   }
 }
 
+/**
+ * Parse a SmartPlant Review .vue binary ArrayBuffer.
+ */
 export function parseVueFile(buffer) {
   const bytes = new Uint8Array(buffer);
   const view = new DataView(buffer);
@@ -791,8 +935,13 @@ export function parseVueFile(buffer) {
       parse230Block(view, base, p70, objEnd, outPos, outNorm, outLines, primStats);
     } else if (geomType === 231) {
       if (p70 + 16 <= objEnd) {
-        const first230Rel = view.getUint32(p70, true);
-        parse230Block(view, base, base + first230Rel, objEnd, outPos, outNorm, outLines, primStats);
+        let blkRel = view.getUint32(p70, true);
+        let guardB = 0;
+        while (blkRel !== 0 && base + blkRel + 24 <= objEnd && guardB++ < 2000) {
+          const blkPos = base + blkRel;
+          parse230Block(view, base, blkPos, objEnd, outPos, outNorm, outLines, primStats);
+          blkRel = view.getUint32(blkPos + 8, true);
+        }
       }
     } else {
       primStats[geomType] = 1;
@@ -835,7 +984,12 @@ export function parseVueFile(buffer) {
   }
 
   return {
-    header: { magic, sourceApp, version, fileSize },
+    header: {
+      magic,
+      sourceApp,
+      version,
+      fileSize,
+    },
     disciplines,
     materials: Array.from(materialsMap.values()),
     objects,
@@ -854,6 +1008,11 @@ function clamp01(v) {
   return Math.max(0, Math.min(1, v));
 }
 
+
+/**
+ * Asynchronous chunked parser for large .vue files with real-time progress callbacks.
+ * Keeps the browser UI responsive while parsing tens of thousands of objects.
+ */
 export async function parseVueFileAsync(buffer, onProgress = null) {
   const bytes = new Uint8Array(buffer);
   const view = new DataView(buffer);
@@ -961,8 +1120,13 @@ export async function parseVueFileAsync(buffer, onProgress = null) {
       parse230Block(view, base, p70, objEnd, outPos, outNorm, outLines, primStats);
     } else if (geomType === 231) {
       if (p70 + 16 <= objEnd) {
-        const first230Rel = view.getUint32(p70, true);
-        parse230Block(view, base, base + first230Rel, objEnd, outPos, outNorm, outLines, primStats);
+        let blkRel = view.getUint32(p70, true);
+        let guardB = 0;
+        while (blkRel !== 0 && base + blkRel + 24 <= objEnd && guardB++ < 2000) {
+          const blkPos = base + blkRel;
+          parse230Block(view, base, blkPos, objEnd, outPos, outNorm, outLines, primStats);
+          blkRel = view.getUint32(blkPos + 8, true);
+        }
       }
     } else {
       primStats[geomType] = 1;
