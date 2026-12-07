@@ -1,5 +1,5 @@
 import { parseVueFileAsync } from './parser/vueParser.js';
-import { parseSmartPlantXml } from './parser/xmlParser.js';
+import { parseSmartPlantXml, isSystemNodeType } from './parser/xmlParser.js';
 import { SceneManager } from './viewer/sceneManager.js';
 import { SectionManager } from './tools/sectionManager.js';
 import { MeasureManager } from './tools/measureManager.js';
@@ -626,13 +626,65 @@ function renderLeftPanel() {
       el.treeContent.innerHTML = '<div class="empty-hint">未加载配套 .xml 文件，可拖入 .xml 以查看工厂层级树</div>';
       return;
     }
+
+    const getPlantIcon = (type) => {
+      switch (type) {
+        case 'P3DPlantRoot': return '<span class="tree-icon ic-plant" title="Plant">🏭</span>';
+        case 'P3DAreaSystem': return '<span class="tree-icon ic-area" title="Area">🗂️</span>';
+        case 'P3DUnitSystem': return '<span class="tree-icon ic-unit" title="Unit">📦</span>';
+        case 'P3DElectricalSystem':
+        case 'P3DConduitSystem':
+        case 'P3DCablewaySystem': return '<span class="tree-icon ic-elec" title="Electrical">⚡</span>';
+        case 'P3DMachinerySystem':
+        case 'P3DEquipment':
+        case 'P3DEquipmentComponent': return '<span class="tree-icon ic-equip" title="Equipment">⚙️</span>';
+        case 'P3DPipingSystem':
+        case 'P3DPipelineSystem':
+        case 'P3DPipeRun': return '<span class="tree-icon ic-pipe" title="Piping">🔧</span>';
+        case 'P3DStructuralSystem':
+        case 'P3DMemberSystemLinear':
+        case 'P3DFooting':
+        case 'P3DStructAssemblyConnection': return '<span class="tree-icon ic-struct" title="Structural">🏗️</span>';
+        case 'P3DDuctingSystem': return '<span class="tree-icon ic-hvac" title="HVAC">🌀</span>';
+        case 'P3DHangerDesignSupport':
+        case 'P3DHangerPipeSupport': return '<span class="tree-icon ic-supp" title="Supports">🔩</span>';
+        default:
+          return isSystemNodeType(type)
+            ? '<span class="tree-icon ic-sys" title="System">📁</span>'
+            : '<span class="tree-icon ic-part" title="Part">▪</span>';
+      }
+    };
+
+    const getVueObj = (node) =>
+      node.isVirtual
+        ? null
+        : state.vueByUid.get(node.normalizedUid) ||
+          state.vueByUid.get(node.normalizedUid.toLowerCase()) ||
+          null;
+
+    // Precompute 3D vueObj IDs for each subtree so folders can show counts, highlight, and toggle visibility
+    const subtreeIdsMap = new WeakMap();
+    const collectSubtreeIds = (node) => {
+      const ids = [];
+      const vo = getVueObj(node);
+      if (vo) ids.push(vo.id);
+      if (node.children) {
+        for (const ch of node.children) {
+          const chIds = collectSubtreeIds(ch);
+          for (let i = 0; i < chIds.length; i++) ids.push(chIds[i]);
+        }
+      }
+      subtreeIdsMap.set(node, ids);
+      return ids;
+    };
+    for (const root of state.xmlData.roots) collectSubtreeIds(root);
+
     const frag = document.createDocumentFragment();
     const renderNode = (node, depth = 0) => {
-      const vueObj =
-        state.vueByUid.get(node.normalizedUid) ||
-        state.vueByUid.get(node.normalizedUid.toLowerCase()) ||
-        null;
+      const vueObj = getVueObj(node);
+      const subtreeIds = subtreeIdsMap.get(node) || [];
       const hasKids = node.children && node.children.length > 0;
+      const isSys = isSystemNodeType(node.type);
       const matchesSelf =
         !q ||
         node.name.toLowerCase().includes(q) ||
@@ -647,30 +699,81 @@ function renderLeftPanel() {
         }
       }
       if (q && !matchesSelf && childNodes.length === 0) return null;
-      if (!vueObj && childNodes.length === 0 && !q) return null;
+      if (!vueObj && !isSys && childNodes.length === 0 && !q) return null;
 
       if (childNodes.length > 0) {
         const det = document.createElement('details');
-        det.className = 'tree-group';
-        det.open = Boolean(q) || depth < 1;
+        det.className = 'tree-group plant-node';
+        // Auto-expand virtual Plant -> Area -> Unit chain so discipline systems are immediately visible
+        det.open = Boolean(q) || node.isVirtual || depth < 1;
+
         const sum = document.createElement('summary');
-        sum.innerHTML = `<span class="group-label">${escapeHtml(node.name)}</span><span class="type-tag">${escapeHtml(node.type.replace(/^P3D/, ''))}</span>`;
-        if (vueObj) sum.addEventListener('click', () => viewer.selectObject(vueObj.id));
+        if (vueObj) {
+          sum.dataset.objId = String(vueObj.id);
+          if (vueObj.id === state.selectedId) sum.classList.add('selected');
+        }
+
+        if (subtreeIds.length > 0) {
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = true;
+          cb.title = '显示/隐藏该分支下全部构件';
+          cb.addEventListener('click', (e) => e.stopPropagation());
+          cb.addEventListener('change', () => {
+            viewer.setObjectsVisible(subtreeIds, cb.checked);
+            det.querySelectorAll('input[type="checkbox"]').forEach((childCb) => {
+              childCb.checked = cb.checked;
+            });
+          });
+          sum.appendChild(cb);
+        }
+
+        const iconWrap = document.createElement('span');
+        iconWrap.innerHTML = getPlantIcon(node.type);
+        sum.appendChild(iconWrap.firstChild);
+
+        const label = document.createElement('span');
+        label.className = 'group-label';
+        label.textContent = node.name;
+        label.title = `${node.name} [${node.type.replace(/^P3D/, '')}]${node.systemPath ? '\n' + node.systemPath : ''}`;
+        sum.appendChild(label);
+
+        if (subtreeIds.length > 0) {
+          const badge = document.createElement('span');
+          badge.className = 'badge';
+          badge.textContent = String(subtreeIds.length);
+          sum.appendChild(badge);
+        } else {
+          const tag = document.createElement('span');
+          tag.className = 'type-tag';
+          tag.textContent = node.type.replace(/^P3D/, '').replace(/System$/, '');
+          sum.appendChild(tag);
+        }
+
+        sum.addEventListener('click', () => {
+          if (vueObj) {
+            viewer.selectObject(vueObj.id);
+          } else if (!node.isVirtual && subtreeIds.length > 0 && subtreeIds.length <= 250) {
+            viewer.highlightMultiple(subtreeIds);
+          }
+        });
+
         det.appendChild(sum);
         const box = document.createElement('div');
-        box.className = 'tree-list';
+        box.className = 'tree-list plant-branch';
         for (const c of childNodes) box.appendChild(c);
         det.appendChild(box);
         return det;
       }
 
       const item = document.createElement('div');
-      item.className = 'tree-item';
+      item.className = isSys ? 'tree-item plant-empty-sys' : 'tree-item';
       if (vueObj) {
         item.dataset.objId = String(vueObj.id);
         if (vueObj.id === state.selectedId) item.classList.add('selected');
       }
-      item.innerHTML = `<span class="item-name">${escapeHtml(node.name)}</span><span class="type-tag">${escapeHtml(node.type.replace(/^P3D/, ''))}</span>`;
+      const shortType = node.type.replace(/^P3D/, '').replace(/System$/, '');
+      item.innerHTML = `${getPlantIcon(node.type)}<span class="item-name" title="${escapeHtml(node.name)}">${escapeHtml(node.name)}</span><span class="type-tag">${escapeHtml(shortType)}</span>`;
       if (vueObj) {
         item.addEventListener('click', () => {
           viewer.selectObject(vueObj.id);
@@ -779,10 +882,15 @@ function renderFindAndSetsPanel() {
 }
 
 function highlightTreeSelection(id) {
-  el.treeContent.querySelectorAll('.tree-item.selected').forEach((n) => n.classList.remove('selected'));
+  el.treeContent.querySelectorAll('.tree-item.selected, .tree-group > summary.selected').forEach((n) => n.classList.remove('selected'));
   if (id === null) return;
-  const target = el.treeContent.querySelector(`.tree-item[data-obj-id="${id}"]`);
+  const target = el.treeContent.querySelector(`[data-obj-id="${id}"]`);
   if (target) {
+    let parent = target.parentElement;
+    while (parent && parent !== el.treeContent) {
+      if (parent.tagName === 'DETAILS') parent.open = true;
+      parent = parent.parentElement;
+    }
     target.classList.add('selected');
     target.scrollIntoView({ block: 'nearest' });
   }

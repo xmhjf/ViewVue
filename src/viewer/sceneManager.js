@@ -15,6 +15,20 @@ const DISCIPLINE_PALETTE = {
   Supports: 0xfacc15,
 };
 
+/**
+ * High-Performance Navisworks-Grade Three.js 3D Scene Manager.
+ *
+ * Features:
+ *  - Batched (discipline × material) BufferGeometries (~40-80 draw calls for huge models)
+ *  - O(1) faceIndex -> vueObjectId picking with exact SmartPlant 3D coordinate readout
+ *  - Real-time 6-plane Section Box clipping
+ *  - Clash dual-color (Red/Green) highlight + Dim Others + auto-focus
+ *  - Multi-object Selection Set highlight
+ *  - Perspective / Orthographic camera toggle
+ *  - Orbit & First-Person Walk/Fly navigation (WASD + Q/E + Shift)
+ *  - Appearance Profiler (by-discipline color override & reset)
+ *  - On-demand rendering with 2D projected HUD label/pin synchronization
+ */
 export class SceneManager {
   constructor(container, callbacks = {}) {
     this.container = container;
@@ -61,6 +75,7 @@ export class SceneManager {
     this._setupLights();
     this._setupHelpers();
 
+    // Model root (SmartPlant Z-up -> Three.js Y-up)
     this.modelGroup = new THREE.Group();
     this.modelGroup.rotation.x = -Math.PI / 2;
     this.scene.add(this.modelGroup);
@@ -86,6 +101,7 @@ export class SceneManager {
     this.modelBounds = new THREE.Box3();
     this.drawCallCount = 0;
 
+    // Navigation mode: 'orbit' | 'walk'
     this.navMode = 'orbit';
     this.pressedKeys = new Set();
 
@@ -173,6 +189,7 @@ export class SceneManager {
     };
     window.addEventListener('resize', this._onResize);
 
+    // Walk/Fly keyboard tracking
     window.addEventListener('keydown', (e) => {
       if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
       const k = e.key.toLowerCase();
@@ -199,7 +216,7 @@ export class SceneManager {
 
       const hit = this.pickSurface(e.clientX, e.clientY);
       if (this.callbacks.onSurfaceClick && this.callbacks.onSurfaceClick(hit)) {
-        return;
+        return; // consumed by active tool (Measure / Review Pin)
       }
       this.selectObject(hit ? hit.objectId : null);
     });
@@ -215,6 +232,7 @@ export class SceneManager {
     const visibleBatches = this.pickableMeshes.filter((m) => m.visible);
     const hits = this.raycaster.intersectObjects(visibleBatches, false);
 
+    // Filter out hits clipped away by active section planes
     for (const hit of hits) {
       if (this.clippingPlanes.length > 0) {
         let clipped = false;
@@ -232,6 +250,7 @@ export class SceneManager {
         const objectId = batch.faceObjectIds[hit.faceIndex];
         const worldPoint = hit.point.clone();
         const p = this.modelGroup.position;
+        // Inverse of worldX = spX + p.x, worldY = spZ + p.y, worldZ = -spY + p.z
         const spPoint = [
           worldPoint.x - p.x,
           -(worldPoint.z - p.z),
@@ -300,6 +319,7 @@ export class SceneManager {
     this.navMode = mode;
     this.pressedKeys.clear();
     if (mode === 'walk') {
+      // Bring OrbitControls target close in front of camera so dragging looks around naturally
       const dir = new THREE.Vector3();
       this.camera.getWorldDirection(dir);
       this.controls.target.copy(this.camera.position).addScaledVector(dir, 3.0);
@@ -664,6 +684,28 @@ export class SceneManager {
     }
     posAttr.needsUpdate = true;
     return true;
+  }
+
+  setObjectsVisible(ids, visible) {
+    if (!this.vueData || !ids || ids.length === 0) return;
+    for (const id of ids) {
+      this._setSliceHidden(id, !visible);
+    }
+    if (!visible && this.selectedId !== null && ids.includes(this.selectedId)) {
+      this.selectObject(null);
+    }
+    if (visible) {
+      // Ensure owning discipline batches are visible when re-showing objects
+      const discs = new Set();
+      for (const id of ids) {
+        const obj = this.vueData.objects[id];
+        if (obj) discs.add(obj.discipline);
+      }
+      for (const b of this.batches) {
+        if (discs.has(b.discipline)) b.mesh.visible = true;
+      }
+    }
+    this.requestRender(2);
   }
 
   setDisciplineVisible(disciplineName, visible) {
