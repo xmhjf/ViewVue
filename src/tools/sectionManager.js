@@ -8,10 +8,6 @@ import * as THREE from 'three';
  *  - Blue wireframe bounding box + 6 interactive color-coded 3D face drag handles
  *    directly in the viewport (hover highlights the corresponding face plane; drag to slice)
  *  - Seamless OrbitControls lock during drag + bidirectional sync with UI sliders
- *  - High-performance Stencil Cap with 3-tier exact culling:
- *      1. Active-plane culling (skip planes still at outer model bounds)
- *      2. Camera-side culling (skip cut faces facing away from the camera)
- *      3. Per-batch AABB straddle culling (only draw batches that actually intersect the plane)
  */
 
 const FACE_DEFS = [
@@ -25,22 +21,12 @@ const FACE_DEFS = [
   { key: 'yMin', idx: 1, axis: 'y', normal: new THREE.Vector3(0, 0, 1), worldAxis: new THREE.Vector3(0, 0, 1), spSign: -1, color: 0x22c55e },
 ];
 
-// Maps this.planes[pi] index -> corresponding index in this.bounds / this.current
-// planes[0]=wMinX(spMinX=0), planes[1]=wMaxX(spMaxX=3), planes[2]=wMinY(spMinZ=2),
-// planes[3]=wMaxY(spMaxZ=5), planes[4]=wMinZ(spMaxY=4), planes[5]=wMaxZ(spMinY=1)
-const PLANE_TO_BOUND_IDX = [0, 3, 2, 5, 4, 1];
-
 export class SectionManager {
   constructor(viewer, onChange = null) {
     this.viewer = viewer;
     this.onChange = onChange;
     this.enabled = false;
     this.showBox = true;
-    this.stencilCapEnabled = false;
-    this.stencilGroup = new THREE.Group();
-    this.stencilGroup.visible = false;
-    this.viewer.scene.add(this.stencilGroup);
-    this.capSlots = []; // per-plane { pi, plane, maskGroup, capMesh, batchPairs: [{ batch, worldBox, mBack, mFront }] }
     this.bounds = [0, 0, 0, 10, 10, 10]; // [minX, minY, minZ, maxX, maxY, maxZ] in SP3D coords
     this.current = [0, 0, 0, 10, 10, 10];
 
@@ -77,11 +63,6 @@ export class SectionManager {
     this._suppressNextPointerUp = false;
 
     this._bindPointerEvents();
-
-    // Dynamically cull back-facing stencil planes whenever the camera orbits/pans
-    this.viewer.controls.addEventListener('change', () => {
-      if (this.stencilGroup.visible) this._updateStencilVisibility();
-    });
   }
 
   _buildFaceGizmos() {
@@ -325,175 +306,6 @@ export class SectionManager {
     this.setEnabled(false);
   }
 
-  setStencilCap(enabled) {
-    this.stencilCapEnabled = Boolean(enabled);
-    this._rebuildStencilCaps();
-    this.viewer.requestRender(2);
-  }
-
-  _clearStencilCaps() {
-    const disposedMats = new Set();
-    while (this.stencilGroup.children.length > 0) {
-      const ch = this.stencilGroup.children.pop();
-      if (ch.userData?.ownGeom && ch.geometry) ch.geometry.dispose();
-      if (ch.material && !disposedMats.has(ch.material)) {
-        disposedMats.add(ch.material);
-        ch.material.dispose();
-      }
-      if (ch.children && ch.children.length > 0) {
-        for (const sub of ch.children) {
-          if (sub.material && !disposedMats.has(sub.material)) {
-            disposedMats.add(sub.material);
-            sub.material.dispose();
-          }
-        }
-      }
-    }
-    this.capSlots = [];
-    this.stencilGroup.visible = false;
-  }
-
-  _rebuildStencilCaps() {
-    this._clearStencilCaps();
-    if (!this.enabled || !this.stencilCapEnabled || !this.viewer.batches.length) return;
-
-    this.viewer.modelGroup.updateMatrixWorld(true);
-    const planeGeom = new THREE.PlaneGeometry(1, 1);
-    const pMatPos = this.viewer.modelGroup.position;
-
-    // Precompute world-space bounding box per batch ONCE for exact plane-straddle culling
-    const batchWorldBoxes = this.viewer.batches.map((b) => {
-      if (!b.mesh.geometry.boundingBox) b.mesh.geometry.computeBoundingBox();
-      const wb = b.mesh.geometry.boundingBox.clone();
-      wb.applyMatrix4(this.viewer.modelGroup.matrixWorld);
-      return { batch: b, worldBox: wb };
-    });
-
-    for (let pi = 0; pi < 6; pi++) {
-      const plane = this.planes[pi];
-      const otherPlanes = this.planes.filter((_, idx) => idx !== pi);
-      const baseOrder = (pi + 1) * 10;
-
-      // Back-face stencil increment + Front-face stencil decrement on existing batch geometries (zero geometry copy)
-      const backMat = new THREE.MeshBasicMaterial({
-        colorWrite: false,
-        depthWrite: false,
-        depthTest: false,
-        side: THREE.BackSide,
-        clippingPlanes: [plane],
-        stencilWrite: true,
-        stencilRef: 0,
-        stencilFunc: THREE.AlwaysStencilFunc,
-        stencilFail: THREE.IncrementWrapStencilOp,
-        stencilZFail: THREE.IncrementWrapStencilOp,
-        stencilZPass: THREE.IncrementWrapStencilOp,
-      });
-      const frontMat = new THREE.MeshBasicMaterial({
-        colorWrite: false,
-        depthWrite: false,
-        depthTest: false,
-        side: THREE.FrontSide,
-        clippingPlanes: [plane],
-        stencilWrite: true,
-        stencilRef: 0,
-        stencilFunc: THREE.AlwaysStencilFunc,
-        stencilFail: THREE.DecrementWrapStencilOp,
-        stencilZFail: THREE.DecrementWrapStencilOp,
-        stencilZPass: THREE.DecrementWrapStencilOp,
-      });
-
-      const maskGroup = new THREE.Group();
-      maskGroup.rotation.x = -Math.PI / 2;
-      maskGroup.position.copy(pMatPos);
-      const batchPairs = [];
-      for (const { batch, worldBox } of batchWorldBoxes) {
-        const mBack = new THREE.Mesh(batch.mesh.geometry, backMat);
-        mBack.renderOrder = baseOrder;
-        const mFront = new THREE.Mesh(batch.mesh.geometry, frontMat);
-        mFront.renderOrder = baseOrder + 1;
-        maskGroup.add(mBack, mFront);
-        batchPairs.push({ batch, worldBox, mBack, mFront });
-      }
-      this.stencilGroup.add(maskGroup);
-
-      const capMat = new THREE.MeshStandardMaterial({
-        color: 0x38bdf8,
-        metalness: 0.15,
-        roughness: 0.65,
-        side: THREE.DoubleSide,
-        clippingPlanes: otherPlanes,
-        stencilWrite: true,
-        stencilRef: 0,
-        stencilFunc: THREE.NotEqualStencilFunc,
-        stencilFail: THREE.ReplaceStencilOp,
-        stencilZFail: THREE.ReplaceStencilOp,
-        stencilZPass: THREE.ReplaceStencilOp,
-      });
-      const capMesh = new THREE.Mesh(planeGeom, capMat);
-      capMesh.userData.ownGeom = pi === 0;
-      capMesh.renderOrder = baseOrder + 2;
-      capMesh.onAfterRender = (renderer) => renderer.clearStencil();
-      this.stencilGroup.add(capMesh);
-
-      this.capSlots.push({ pi, plane, maskGroup, capMesh, batchPairs });
-    }
-    this.stencilGroup.visible = true;
-    this._syncCapMeshes();
-    this._updateStencilVisibility();
-  }
-
-  /**
-   * 3-Tier Exact Stencil Culling (10x-30x GPU speedup with identical visual output):
-   *  1. Skip planes still sitting at outer model bounds (not slicing anything)
-   *  2. Skip planes facing away from the camera (cut face cannot be seen)
-   *  3. For each visible active plane, only draw batches whose world AABB actually straddles the plane
-   */
-  _updateStencilVisibility() {
-    if (!this.stencilGroup.visible || this.capSlots.length === 0) return;
-    const camPos = this.viewer.camera.position;
-
-    for (const slot of this.capSlots) {
-      const bIdx = PLANE_TO_BOUND_IDX[slot.pi];
-      const isSliced = Math.abs(this.current[bIdx] - this.bounds[bIdx]) > 0.01;
-      // Plane normal points INWARD to the kept volume; camera sees the cut cap only when on the clipped side (dist < 0)
-      const isCameraFacing = isSliced && slot.plane.distanceToPoint(camPos) < 0.05;
-
-      if (!isCameraFacing) {
-        slot.maskGroup.visible = false;
-        slot.capMesh.visible = false;
-        continue;
-      }
-
-      let anyIntersecting = false;
-      for (const pair of slot.batchPairs) {
-        const hit = pair.batch.mesh.visible && slot.plane.intersectsBox(pair.worldBox);
-        pair.mBack.visible = hit;
-        pair.mFront.visible = hit;
-        if (hit) anyIntersecting = true;
-      }
-
-      slot.maskGroup.visible = anyIntersecting;
-      slot.capMesh.visible = anyIntersecting;
-    }
-  }
-
-  _syncCapMeshes() {
-    if (!this.stencilGroup.visible || this.capSlots.length === 0) return;
-    const size = this.boxHelper.scale;
-    const center = this.boxHelper.position;
-    const maxDim = Math.max(size.x, size.y, size.z, 10) * 1.5;
-    const coplanar = new THREE.Vector3();
-    const target = new THREE.Vector3();
-    for (const { plane, capMesh } of this.capSlots) {
-      const dist = plane.distanceToPoint(center);
-      coplanar.copy(center).addScaledVector(plane.normal, -dist);
-      capMesh.position.copy(coplanar);
-      target.copy(coplanar).sub(plane.normal);
-      capMesh.lookAt(target);
-      capMesh.scale.set(maxDim, maxDim, 1);
-    }
-  }
-
   setEnabled(enabled) {
     this.enabled = Boolean(enabled);
     this.viewer.renderer.localClippingEnabled = this.enabled;
@@ -501,10 +313,8 @@ export class SectionManager {
     if (this.enabled) {
       this._updatePlanes();
       this.viewer.setClippingPlanes(this.planes);
-      if (this.stencilCapEnabled) this._rebuildStencilCaps();
     } else {
       this._setHovered(null);
-      this._clearStencilCaps();
       this.viewer.setClippingPlanes([]);
     }
     this.viewer.requestRender(2);
@@ -612,7 +422,5 @@ export class SectionManager {
       const mult = this.activeDrag?.item === item ? 1.35 : this.hoveredItem === item ? 1.25 : 1.0;
       this._updateHandleScale(item, mult);
     }
-    this._syncCapMeshes();
-    this._updateStencilVisibility();
   }
 }

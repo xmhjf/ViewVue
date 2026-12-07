@@ -63,7 +63,6 @@ const el = {
   // Section controls
   secEnable: document.getElementById('secEnable'),
   secShowBox: document.getElementById('secShowBox'),
-  secStencilCap: document.getElementById('secStencilCap'),
   secReset: document.getElementById('secReset'),
   secXMin: document.getElementById('secXMin'),
   secXMax: document.getElementById('secXMax'),
@@ -1134,7 +1133,6 @@ el.secEnable.addEventListener('change', () => {
   el.btnToolSection.classList.toggle('active', sectionMgr.enabled);
 });
 el.secShowBox.addEventListener('change', () => sectionMgr.setShowBox(el.secShowBox.checked));
-el.secStencilCap.addEventListener('change', () => sectionMgr.setStencilCap(el.secStencilCap.checked));
 el.secReset.addEventListener('click', () => {
   sectionMgr.reset();
   syncSectionSliders();

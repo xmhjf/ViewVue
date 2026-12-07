@@ -20,9 +20,9 @@
   - `4` / `15` / `16` / `3` / `40`：独立多边形、圆盘、圆弧、轴网线段与点标记
 - **模型完整性自动体检**：解析阶段自动统计未支持图元/曲线、静默丢弃图元、空几何对象与包围盒偏差，支持一键定位异常构件并导出 JSON 诊断报告。
 
-### 2. 设计端 SP3D 工厂目录树复原 (`src/parser/xmlParser.js`)
+### 2. 设计端 SP3D 工厂目录树复原 (`src/parser/xmlParser.js`, `src/utils/sp3dIcons.js`)
 - 自动剥离 `AAAV:M:` 等模型前缀，实现 `.vue` 几何与 `.xml` 业务属性的 100% UID 精准关联。
-- 按 SmartPlant 3D 真实关系方向重建与设计端 **Workspace Explorer** 一致的系统层级（`Plant -> Area -> Unit -> Electrical / Equipment / HVAC / Process / Structural / Supports`）：
+- 按 SmartPlant 3D 真实关系方向重建与设计端 **Workspace Explorer** 一致的系统层级（`Plant -> Area -> Unit -> Electrical / Equipment / HVAC / Process / Structural / Supports`），配套完整 SP3D 矢量 SVG 图标集：
   - 子→父关系：`PBSSystemHierarchy`、`PipingConnectors`、`SPSMemberSystemSysParent`、`MemberDesignParent`、`EquipmentNozzle`、`EquipmentComponents`、`EquipmentComponentComponents`、`EquipmentFoundationPortComposition`、`SupportHasComponents` 等。
   - 父→子关系：`OwnsPartOcc`、`OwnsImpliedParts`、`OwnsImpliedItems`。
   - 兜底归属：支持基于 `I3DSystemHierarchy.SP3D_SystemPath` 挂接防火层（`P3DFireProofing`）及基于 `I3DRange` 包围盒归属基础组件/节点板（`P3DFootingComponent`、`P3DCustomPlatePart`），并自动还原顶层 `Plant / Area / Unit` 虚拟节点。
@@ -36,7 +36,7 @@
 - **IndexedDB 本地秒开缓存**：64 MB 以下模型自动缓存合批结果实现再次打开秒开；超过 64 MB 自动跳过整包序列化防止浏览器 OOM。
 
 ### 4. Navisworks 级三维审查工具集 (`src/tools/`)
-- **六面交互式剖切盒 (`sectionManager.js`)**：支持三维视图直接拖拽 X/Y/Z 箭头手柄推拉 6 个剖切面、滑块微调与 **Stencil Cap 剖切断面实心封口**。
+- **六面交互式剖切盒 (`sectionManager.js`)**：支持三维视图直接拖拽 X/Y/Z 箭头手柄推拉 6 个剖切面与滑块微调。
 - **精确测量 (`measureManager.js`)**：点到点三维测距（显示直线距离 D 与 ΔX/ΔY/ΔZ）及 SmartPlant 真实米制坐标（E / N / EL）拾取。
 - **跨专业碰撞检查 (`clashDetector.js`)**：支持硬碰撞（Hard Clash）与净距检查（Clearance），红/绿双色高亮 + 周边淡化聚焦，支持导出 CSV 碰撞报告。
 - **视点与 3D 审查图钉 (`viewpointManager.js`)**：保存相机视点/剖切状态与缩略图、在模型表面放置带状态流转（待处理 / 已确认 / 已解决）的 3D 图钉，支持 JSON 导入/导出。
@@ -88,12 +88,13 @@ ViewVue/
 │   │   ├── sceneManager.js         # Three.js 合批渲染、两级 AABB/BVH 拾取、显隐与相机控制
 │   │   └── viewCube.js             # 右上角交互式 3D ViewCube 导航立方体
 │   ├── tools/
-│   │   ├── sectionManager.js       # 6 面剖切盒、拖拽手柄与 Stencil Cap 断面封口
+│   │   ├── sectionManager.js       # 6 面剖切盒与三维拖拽手柄
 │   │   ├── measureManager.js       # 点到点测距与 SmartPlant 真实坐标拾取
 │   │   ├── clashDetector.js        # 跨专业硬碰撞/净距检查与 CSV 导出
 │   │   └── viewpointManager.js     # 视点保存、3D 审查图钉与 JSON 导入/导出
 │   └── utils/
-│       └── modelCache.js           # IndexedDB 本地缓存（带大文件 OOM 防护）
+│       ├── modelCache.js           # IndexedDB 本地缓存（带大文件 OOM 防护）
+│       └── sp3dIcons.js            # SmartPlant 3D Workspace Explorer 目录树矢量图标集
 └── test/
     └── verifyParser.mjs            # Node.js 自动化解析与完整性验证脚本
 ```
