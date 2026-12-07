@@ -8,7 +8,7 @@
  *  - 231: Multi-group assembly container
  *  - 230: Transformed geometry group (4x4 double matrix + primitive linked list)
  *  -  14: Planar face with outer boundary loop (lines, polylines, circles, arcs)
- *  -  31: Extruded surface (circle, polyline, or complex curve along vector)
+ *  -  31: Extruded surface / capped solid (circle, polyline, or complex curve along vector)
  *  -  32: Surface of revolution (circle, arc, polyline, or complex curve around axis)
  *  -  33: Ruled surface (loft between two cross-section curves)
  *  -  23: Cone / Frustum
@@ -19,7 +19,7 @@
  *  -  40: Point marker
  */
 
-const CURVE_SEGMENTS = 20;
+const CURVE_SEGMENTS = 24;
 const REV_SEGMENTS = 24;
 const TORUS_MAJOR_SEGMENTS = 24;
 const TORUS_MINOR_SEGMENTS = 14;
@@ -59,6 +59,16 @@ function transformPoint(pt, m) {
     x * m[0] + y * m[4] + z * m[8] + m[12],
     x * m[1] + y * m[5] + z * m[9] + m[13],
     x * m[2] + y * m[6] + z * m[10] + m[14],
+  ];
+}
+
+function transformDir(dir, m) {
+  if (!m) return dir;
+  const [x, y, z] = dir;
+  return [
+    x * m[0] + y * m[4] + z * m[8],
+    x * m[1] + y * m[5] + z * m[9],
+    x * m[2] + y * m[6] + z * m[10],
   ];
 }
 
@@ -113,7 +123,6 @@ function sampleCurve(view, base, relOffset, curveType, segments = CURVE_SEGMENTS
   if (pos < 0 || pos >= view.byteLength) return [];
 
   if (curveType === 3) {
-    // Line segment: origin(3d), dir(3d), t0(1d), t1(1d)
     if (pos + 64 > view.byteLength) return [];
     const origin = readVec3(view, pos);
     const dir = readVec3(view, pos + 24);
@@ -126,7 +135,6 @@ function sampleCurve(view, base, relOffset, curveType, segments = CURVE_SEGMENTS
   }
 
   if (curveType === 4) {
-    // Polyline: +0x00 pts_rel (u32), +0x04 count (u32)
     if (pos + 8 > view.byteLength) return [];
     const ptsRel = view.getUint32(pos, true);
     const count = view.getUint32(pos + 4, true);
@@ -140,7 +148,6 @@ function sampleCurve(view, base, relOffset, curveType, segments = CURVE_SEGMENTS
   }
 
   if (curveType === 15 || curveType === 16) {
-    // Circle/Ellipse (15, 80B) or Arc (16, 96B)
     const needed = curveType === 16 ? 96 : 80;
     if (pos + needed > view.byteLength) return [];
     const center = readVec3(view, pos);
@@ -177,7 +184,6 @@ function sampleCurve(view, base, relOffset, curveType, segments = CURVE_SEGMENTS
   }
 
   if (curveType === 12) {
-    // Complex/Composite curve: +0x00 arr_rel (u32), +0x04 count (u32)
     if (pos + 8 > view.byteLength) return [];
     const arrRel = view.getUint32(pos, true);
     const count = view.getUint32(pos + 4, true);
@@ -201,9 +207,6 @@ function sampleCurve(view, base, relOffset, curveType, segments = CURVE_SEGMENTS
   return [];
 }
 
-/**
- * Chain unordered/ordered curve segments into a continuous loop of 3D points.
- */
 function chainCurveSegments(segList) {
   const valid = segList.filter((s) => s.length >= 2);
   if (valid.length === 0) return [];
@@ -250,8 +253,9 @@ function chainCurveSegments(segList) {
 
 /**
  * Simple robust 2D ear-clipping triangulation for a planar 3D polygon.
+ * Optional `desiredNormalDir` (world space) ensures outward-facing winding & normal.
  */
-function triangulatePlanarPolygon(pts, outPos, outNorm, mat) {
+function triangulatePlanarPolygon(pts, outPos, outNorm, mat, desiredNormalDir = null) {
   const clean = [];
   for (let i = 0; i < pts.length; i++) {
     const p = transformPoint(pts[i], mat);
@@ -275,7 +279,12 @@ function triangulatePlanarPolygon(pts, outPos, outNorm, mat) {
   }
   const nLen = Math.hypot(nx, ny, nz);
   if (nLen < 1e-12) return;
-  const normal = [nx / nLen, ny / nLen, nz / nLen];
+  let normal = [nx / nLen, ny / nLen, nz / nLen];
+
+  if (desiredNormalDir && vecDot(normal, desiredNormalDir) < 0) {
+    clean.reverse();
+    normal = [-normal[0], -normal[1], -normal[2]];
+  }
 
   if (n === 3) {
     pushTri(clean[0], clean[1], clean[2], normal, outPos, outNorm);
@@ -423,19 +432,38 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
   }
 
   if (pType === 31) {
+    // Extruded Surface / Solid:
+    // +0x00 extrudeVec (3d), +0x1c flags (bit 0x10000 = solid/capped), +0x20 (curve_rel, curve_type)
     if (dp + 0x28 > view.byteLength) return;
     const extVec = readVec3(view, dp);
+    const flags = view.getUint32(dp + 0x1c, true);
+    const isCapped = (flags & 0x10000) !== 0;
     const cRel = view.getUint32(dp + 0x20, true);
     const cType = view.getUint32(dp + 0x24, true);
     const pts = sampleCurve(view, base, cRel, cType);
     if (pts.length < 2) return;
 
-    for (let i = 0; i < pts.length - 1; i++) {
-      const a0 = transformPoint(pts[i], mat);
-      const b0 = transformPoint(pts[i + 1], mat);
-      const a1 = transformPoint(vecAdd(pts[i], extVec), mat);
-      const b1 = transformPoint(vecAdd(pts[i + 1], extVec), mat);
-      pushQuad(a0, b0, b1, a1, outPos, outNorm);
+    const extLen = vecLen(extVec);
+    if (extLen > 1e-9) {
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a0 = transformPoint(pts[i], mat);
+        const b0 = transformPoint(pts[i + 1], mat);
+        const a1 = transformPoint(vecAdd(pts[i], extVec), mat);
+        const b1 = transformPoint(vecAdd(pts[i + 1], extVec), mat);
+        pushQuad(a0, b0, b1, a1, outPos, outNorm);
+      }
+    }
+
+    // Generate solid end caps (fixes hollow flanges, nozzles, cylinders, and capped prisms)
+    const isClosedProfile = cType === 15 || (pts.length >= 3 && ptDistSq(pts[0], pts[pts.length - 1]) < 1e-4);
+    if (isCapped && isClosedProfile && pts.length >= 3) {
+      const worldDir = extLen > 1e-9 ? vecNorm(transformDir(extVec, mat)) : null;
+      const negDir = worldDir ? [-worldDir[0], -worldDir[1], -worldDir[2]] : null;
+      triangulatePlanarPolygon(pts, outPos, outNorm, mat, negDir);
+      if (extLen > 1e-9) {
+        const topPts = pts.map((p) => vecAdd(p, extVec));
+        triangulatePlanarPolygon(topPts, outPos, outNorm, mat, worldDir);
+      }
     }
     return;
   }
@@ -445,6 +473,8 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
     const axisOrigin = readVec3(view, dp);
     const axisDir = readVec3(view, dp + 24);
     const sweepAngle = view.getFloat64(dp + 48, true);
+    const flags = view.getUint32(dp + 0x3c, true);
+    const isCapped = (flags & 0x10000) !== 0;
     const cRel = view.getUint32(dp + 0x40, true);
     const cType = view.getUint32(dp + 0x44, true);
     const profile = sampleCurve(view, base, cRel, cType);
@@ -461,6 +491,15 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
       const r1 = rings[s + 1];
       for (let i = 0; i < profile.length - 1; i++) {
         pushQuad(r0[i], r0[i + 1], r1[i + 1], r1[i], outPos, outNorm);
+      }
+    }
+
+    if (isCapped && Math.abs(sweepAngle) < Math.PI * 2 - 1e-3 && profile.length >= 3) {
+      const isClosed = cType === 15 || ptDistSq(profile[0], profile[profile.length - 1]) < 1e-4;
+      if (isClosed) {
+        triangulatePlanarPolygon(profile, outPos, outNorm, mat);
+        const endProfile = profile.map((p) => rotatePointAroundAxis(p, axisOrigin, axisDir, sweepAngle));
+        triangulatePlanarPolygon(endProfile, outPos, outNorm, mat);
       }
     }
     return;
