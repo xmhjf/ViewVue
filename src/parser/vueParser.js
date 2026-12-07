@@ -19,10 +19,29 @@
  *  -  40: Point marker
  */
 
-const CURVE_SEGMENTS = 24;
-const REV_SEGMENTS = 24;
-const TORUS_MAJOR_SEGMENTS = 24;
-const TORUS_MINOR_SEGMENTS = 14;
+let CURVE_SEGMENTS = 24;
+let REV_SEGMENTS = 24;
+let TORUS_MAJOR_SEGMENTS = 24;
+let TORUS_MINOR_SEGMENTS = 14;
+
+function configureAdaptiveLod(objectCount) {
+  if (objectCount > 6000) {
+    CURVE_SEGMENTS = 12;
+    REV_SEGMENTS = 12;
+    TORUS_MAJOR_SEGMENTS = 12;
+    TORUS_MINOR_SEGMENTS = 8;
+  } else if (objectCount > 1500) {
+    CURVE_SEGMENTS = 16;
+    REV_SEGMENTS = 16;
+    TORUS_MAJOR_SEGMENTS = 16;
+    TORUS_MINOR_SEGMENTS = 10;
+  } else {
+    CURVE_SEGMENTS = 24;
+    REV_SEGMENTS = 24;
+    TORUS_MAJOR_SEGMENTS = 24;
+    TORUS_MINOR_SEGMENTS = 14;
+  }
+}
 
 function readCString(bytes, offset, maxLen = 256) {
   if (offset < 0 || offset >= bytes.length) return '';
@@ -705,6 +724,7 @@ export function parseVueFile(buffer) {
   }
 
   rawObjects.sort((a, b) => a.offset - b.offset);
+  configureAdaptiveLod(rawObjects.length);
 
   const materialsMap = new Map();
   function getMaterial(matOffset) {
@@ -872,6 +892,7 @@ export async function parseVueFileAsync(buffer, onProgress = null) {
   }
 
   rawObjects.sort((a, b) => a.offset - b.offset);
+  configureAdaptiveLod(rawObjects.length);
 
   const materialsMap = new Map();
   function getMaterial(matOffset) {

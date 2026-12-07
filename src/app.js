@@ -170,12 +170,12 @@ async function handleFiles(fileList) {
         state.vueByUid.set(obj.uid.toLowerCase(), obj);
       }
 
-      updateLoading(`构建 Three.js 三维场景`, buildBase, `正在生成网格与材质...`);
+      updateLoading(`构建合批三维场景`, buildBase, `正在按专业与材质合并几何批次...`);
       await viewer.loadVueDataAsync(state.vueData, ({ current, total, percent }) => {
         updateLoading(
-          `构建 Three.js 三维场景`,
+          `构建合批三维场景`,
           buildBase + (percent / 100) * buildSpan,
-          `上传网格 ${current} / ${total}`
+          `合并渲染批次 ${current} / ${total}`
         );
       });
 
@@ -185,14 +185,14 @@ async function handleFiles(fileList) {
       const xmlMatched = countXmlMatches();
       setStatus(
         `已加载 ${vueFile.name} (${state.vueData.header.sourceApp} ${state.vueData.header.version}) · 总耗时 ${elapsed} ms`,
-        `对象: ${s.objectCount} | 三角面: ${s.totalTriangles.toLocaleString()} | 材质: ${s.materialCount}${state.xmlData ? ` | XML匹配: ${xmlMatched}` : ''}`
+        `对象: ${s.objectCount} | 三角面: ${s.totalTriangles.toLocaleString()} | 绘制批次: ${viewer.drawCallCount}${state.xmlData ? ` | XML匹配: ${xmlMatched}` : ''}`
       );
     } else if (xmlFile && state.vueData) {
       const s = state.vueData.stats;
       const xmlMatched = countXmlMatches();
       setStatus(
         `已关联属性文件 ${xmlFile.name}`,
-        `对象: ${s.objectCount} | 三角面: ${s.totalTriangles.toLocaleString()} | XML匹配: ${xmlMatched}`
+        `对象: ${s.objectCount} | 三角面: ${s.totalTriangles.toLocaleString()} | 绘制批次: ${viewer.drawCallCount} | XML匹配: ${xmlMatched}`
       );
     }
 
@@ -284,29 +284,52 @@ function renderTree() {
 
       const list = document.createElement('div');
       list.className = 'tree-list';
-      for (const obj of objs) {
-        const item = document.createElement('div');
-        item.className = 'tree-item';
-        item.dataset.objId = String(obj.id);
-        if (obj.id === state.selectedId) item.classList.add('selected');
+      const PAGE_SIZE = 200;
+      let rendered = 0;
 
-        const swatch = document.createElement('span');
-        swatch.className = 'swatch';
-        const [r, g, b] = obj.material.diffuse.map((v) => Math.round(v * 255));
-        swatch.style.background = `rgb(${r},${g},${b})`;
+      const appendChunk = () => {
+        const frag = document.createDocumentFragment();
+        const end = Math.min(objs.length, rendered + PAGE_SIZE);
+        for (let i = rendered; i < end; i++) {
+          const obj = objs[i];
+          const item = document.createElement('div');
+          item.className = 'tree-item';
+          item.dataset.objId = String(obj.id);
+          if (obj.id === state.selectedId) item.classList.add('selected');
 
-        const text = document.createElement('span');
-        text.className = 'item-name';
-        text.textContent = getDisplayName(obj);
-        text.title = `${getDisplayName(obj)}\nUID: ${obj.uid}`;
+          const swatch = document.createElement('span');
+          swatch.className = 'swatch';
+          const [r, g, b] = obj.material.diffuse.map((v) => Math.round(v * 255));
+          swatch.style.background = `rgb(${r},${g},${b})`;
 
-        item.append(swatch, text);
-        item.addEventListener('click', () => {
-          viewer.selectObject(obj.id);
-          viewer.fitToSelected();
-        });
-        list.appendChild(item);
-      }
+          const text = document.createElement('span');
+          text.className = 'item-name';
+          text.textContent = getDisplayName(obj);
+          text.title = `${getDisplayName(obj)}\nUID: ${obj.uid}`;
+
+          item.append(swatch, text);
+          item.addEventListener('click', () => {
+            viewer.selectObject(obj.id);
+            viewer.fitToSelected();
+          });
+          frag.appendChild(item);
+        }
+        rendered = end;
+        const oldMore = list.querySelector('.load-more-btn');
+        if (oldMore) oldMore.remove();
+        list.appendChild(frag);
+        if (rendered < objs.length) {
+          const moreBtn = document.createElement('button');
+          moreBtn.className = 'btn load-more-btn';
+          moreBtn.style.width = '100%';
+          moreBtn.style.marginTop = '4px';
+          moreBtn.textContent = `加载更多（剩余 ${objs.length - rendered} 项）`;
+          moreBtn.addEventListener('click', appendChunk);
+          list.appendChild(moreBtn);
+        }
+      };
+
+      appendChunk();
       details.appendChild(list);
       el.treeContent.appendChild(details);
     }
@@ -411,6 +434,7 @@ function renderInspector(id) {
         <div class="prop-row"><span>三角面数</span><span>${s.totalTriangles.toLocaleString()}</span></div>
         <div class="prop-row"><span>线段数</span><span>${s.totalLineSegments}</span></div>
         <div class="prop-row"><span>材质数</span><span>${s.materialCount}</span></div>
+        <div class="prop-row"><span>绘制批次</span><span>${viewer.drawCallCount}</span></div>
         <div class="prop-row"><span>范围 X (m)</span><span>${bb[0].toFixed(2)} ~ ${bb[3].toFixed(2)}</span></div>
         <div class="prop-row"><span>范围 Y (m)</span><span>${bb[1].toFixed(2)} ~ ${bb[4].toFixed(2)}</span></div>
         <div class="prop-row"><span>范围 Z (m)</span><span>${bb[2].toFixed(2)} ~ ${bb[5].toFixed(2)}</span></div>
