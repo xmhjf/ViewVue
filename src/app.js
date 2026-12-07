@@ -46,6 +46,7 @@ const el = {
   btnToolCoords: document.getElementById('btnToolCoords'),
   btnToolPin: document.getElementById('btnToolPin'),
   btnSnapshot: document.getElementById('btnSnapshot'),
+  btnAudit: document.getElementById('btnAudit'),
   leftSearchWrap: document.getElementById('leftSearchWrap'),
   searchInput: document.getElementById('searchInput'),
   treeContent: document.getElementById('treeContent'),
@@ -258,6 +259,9 @@ async function handleFiles(fileList) {
       await viewer.loadVueDataAsync(state.vueData, ({ current, total, percent }) => {
         updateLoading(`构建合批三维场景`, buildBase + (percent / 100) * buildSpan, `合并渲染批次 ${current} / ${total}`);
       });
+
+      // Update Model Completeness Audit badge
+      updateAuditBadge();
 
       // Initialize Section Box & Clash dropdowns for new model
       sectionMgr.initFromModelBBox(state.vueData.bbox);
@@ -719,6 +723,66 @@ function highlightTreeSelection(id) {
   }
 }
 
+
+function updateAuditBadge() {
+  const diag = state.vueData?.diagnostics;
+  if (!diag || !el.btnAudit) return;
+  el.btnAudit.classList.remove('hidden', 'audit-ok', 'audit-warn');
+  const s = diag.summary;
+  if (s.isClean) {
+    el.btnAudit.textContent = '✓ 完整';
+    el.btnAudit.classList.add('audit-ok');
+    el.btnAudit.title = '模型几何完整性 100%（0 未支持图元，0 包围盒异常）';
+  } else {
+    const issues = s.unhandledPrimCount + s.unhandledCurveCount + s.emptyObjectCount + s.bboxAnomalyCount;
+    el.btnAudit.textContent = `⚠ 缺失 ${issues}`;
+    el.btnAudit.classList.add('audit-warn');
+    el.btnAudit.title = '检测到未支持图元或包围盒异常，点击查看体检报告';
+  }
+}
+
+function renderDiagnosticsHtml() {
+  const diag = state.vueData?.diagnostics;
+  if (!diag) return '';
+  const s = diag.summary;
+  const uPrims = Object.entries(diag.unhandledPrimTypes);
+  const uCurves = Object.entries(diag.unhandledCurveTypes);
+
+  let html = `
+    <div class="prop-section">
+      <div class="prop-title">模型完整性自动体检 ${s.isClean ? '<span style="color:#86efac;float:right">100% 完整</span>' : '<span style="color:#fcd34d;float:right">发现异常</span>'}</div>
+      <div class="prop-row"><span>未支持图元类型</span><span class="mono">${uPrims.length === 0 ? '0' : uPrims.map(([k,v]) => `type ${k} (×${v.count})`).join(', ')}</span></div>
+      <div class="prop-row"><span>未支持曲线类型</span><span class="mono">${uCurves.length === 0 ? '0' : uCurves.map(([k,v]) => `type ${k} (×${v.count})`).join(', ')}</span></div>
+      <div class="prop-row"><span>静默丢弃图元</span><span class="mono">${s.silentDropCount}</span></div>
+      <div class="prop-row"><span>空几何对象</span><span class="mono">${s.emptyObjectCount}</span></div>
+      <div class="prop-row"><span>包围盒缺失/越界</span><span class="mono">${s.bboxAnomalyCount}</span></div>
+      <div style="padding:8px 10px;">
+        <button id="btnExportDiag" class="btn sm full">导出完整性诊断报告 (JSON)</button>
+      </div>
+    </div>
+  `;
+
+  if (diag.emptyObjects.length > 0 || diag.bboxAnomalies.length > 0) {
+    html += `<div class="prop-section"><div class="prop-title">异常构件列表（点击定位）</div>`;
+    for (const item of diag.bboxAnomalies.slice(0, 30)) {
+      const obj = state.vueData.objects[item.id];
+      html += `<div class="audit-item" data-audit-id="${item.id}">
+        <div style="color:#fcd34d;font-weight:600">包围盒偏差 ${item.errM} m · ${escapeHtml(obj ? getDisplayName(obj) : item.uid)}</div>
+        <div class="mono" style="color:var(--muted)">[${escapeHtml(item.discipline)}] prims: ${escapeHtml(JSON.stringify(item.primStats))}</div>
+      </div>`;
+    }
+    for (const item of diag.emptyObjects.slice(0, 30)) {
+      const obj = state.vueData.objects[item.id];
+      html += `<div class="audit-item" data-audit-id="${item.id}">
+        <div style="color:#fca5a5;font-weight:600">空几何 · ${escapeHtml(obj ? getDisplayName(obj) : item.uid)}</div>
+        <div class="mono" style="color:var(--muted)">[${escapeHtml(item.discipline)}] geomType: ${item.geomType}, prims: ${escapeHtml(JSON.stringify(item.primStats))}</div>
+      </div>`;
+    }
+    html += `</div>`;
+  }
+  return html;
+}
+
 function renderInspector(id) {
   if (id === null || !state.vueData) {
     if (!state.vueData) {
@@ -740,6 +804,7 @@ function renderInspector(id) {
         <div class="prop-row"><span>范围 Y (m)</span><span>${bb[1].toFixed(2)} ~ ${bb[4].toFixed(2)}</span></div>
         <div class="prop-row"><span>范围 Z (m)</span><span>${bb[2].toFixed(2)} ~ ${bb[5].toFixed(2)}</span></div>
       </div>
+      ${renderDiagnosticsHtml()}
       ${
         state.xmlData
           ? `<div class="prop-section">
@@ -751,6 +816,24 @@ function renderInspector(id) {
           : ''
       }
     `;
+    const expBtn = document.getElementById('btnExportDiag');
+    if (expBtn) {
+      expBtn.addEventListener('click', () => {
+        const report = {
+          header: state.vueData.header,
+          stats: state.vueData.stats,
+          diagnostics: state.vueData.diagnostics,
+        };
+        downloadFile(`ViewVue_Diagnostics_${Date.now()}.json`, JSON.stringify(report, null, 2), 'application/json');
+      });
+    }
+    el.inspectorContent.querySelectorAll('[data-audit-id]').forEach((node) => {
+      node.addEventListener('click', () => {
+        const oid = Number(node.dataset.auditId);
+        viewer.selectObject(oid);
+        viewer.fitToSelected();
+      });
+    });
     return;
   }
 
@@ -870,6 +953,11 @@ el.btnSnapshot.addEventListener('click', () => {
   a.href = url;
   a.download = `ViewVue_Snapshot_${Date.now()}.png`;
   a.click();
+});
+el.btnAudit.addEventListener('click', () => {
+  switchRightTab('inspector');
+  viewer.selectObject(null);
+  renderInspector(null);
 });
 
 // Section sliders

@@ -7,11 +7,13 @@
  * Supported geometry types:
  *  - 231: Multi-group assembly container
  *  - 230: Transformed geometry group (4x4 double matrix + primitive linked list)
- *  -  14: Planar face with outer boundary loop (lines, polylines, circles, arcs)
+ *  -  14: Planar face with outer boundary loop (lines, polylines, circles, arcs, B-splines)
  *  -  31: Extruded surface / capped solid (circle, polyline, or complex curve along vector)
  *  -  32: Surface of revolution (circle, arc, polyline, or complex curve around axis)
  *  -  33: Ruled surface (loft between two cross-section curves)
- *  -  23: Cone / Frustum
+ *  -  23: Cone / Frustum / Cylinder (full & partial trimmed)
+ *  -  24: B-Spline / NURBS surface (curved/helical handrails, swept tubes)
+ *  -  27: B-Spline / NURBS curve
  *  -  29: Sphere
  *  -  30: Torus (full & trimmed elbow)
  *  -   4: Standalone polygon / polyline
@@ -136,10 +138,84 @@ function readVec3(view, offset) {
   ];
 }
 
+
+/**
+ * Evaluate B-Spline basis functions N_{i,p}(t) at parameter t using Cox-de Boor.
+ * Returns { span, basis } where basis has length (degree + 1) for control points [span - degree .. span].
+ */
+function evalBSplineBasis(knots, numPoles, degree, t) {
+  const n = numPoles - 1;
+  const p = degree;
+  const tMin = knots[p];
+  const tMax = knots[n + 1];
+  const clamped = Math.max(tMin, Math.min(tMax, t));
+
+  let span = p;
+  if (clamped >= tMax - 1e-12) {
+    span = n;
+  } else {
+    let low = p;
+    let high = n + 1;
+    let mid = (low + high) >> 1;
+    while (clamped < knots[mid] || clamped >= knots[mid + 1]) {
+      if (clamped < knots[mid]) high = mid;
+      else low = mid;
+      mid = (low + high) >> 1;
+      if (high - low <= 1) { span = low; break; }
+    }
+    span = mid;
+  }
+
+  const N = new Float64Array(p + 1);
+  const left = new Float64Array(p + 1);
+  const right = new Float64Array(p + 1);
+  N[0] = 1.0;
+
+  for (let j = 1; j <= p; j++) {
+    left[j] = clamped - knots[span + 1 - j];
+    right[j] = knots[span + j] - clamped;
+    let saved = 0.0;
+    for (let r = 0; r < j; r++) {
+      const denom = right[r + 1] + left[j - r];
+      const temp = Math.abs(denom) > 1e-14 ? N[r] / denom : 0.0;
+      N[r] = saved + right[r + 1] * temp;
+      saved = left[j - r] * temp;
+    }
+    N[j] = saved;
+  }
+
+  return { span, basis: N };
+}
+
+function readHexSample(view, pos, maxBytes = 96) {
+  if (pos < 0 || pos >= view.byteLength) return '';
+  const len = Math.min(maxBytes, view.byteLength - pos);
+  let out = '';
+  for (let i = 0; i < len; i++) {
+    out += view.getUint8(pos + i).toString(16).padStart(2, '0');
+    if ((i + 1) % 4 === 0 && i + 1 < len) out += ' ';
+  }
+  return out;
+}
+
+function recordUnhandled(map, typeId, view, pos, ctx) {
+  let entry = map[typeId];
+  if (!entry) {
+    entry = {
+      count: 0,
+      sampleUid: ctx?.uid || '',
+      sampleDiscipline: ctx?.discipline || '',
+      sampleHex: readHexSample(view, pos, 96),
+    };
+    map[typeId] = entry;
+  }
+  entry.count++;
+}
+
 /**
  * Sample any supported curve type into an array of 3D points.
  */
-function sampleCurve(view, base, relOffset, curveType, segments = CURVE_SEGMENTS) {
+function sampleCurve(view, base, relOffset, curveType, segments = CURVE_SEGMENTS, diag = null) {
   const pos = base + relOffset;
   if (pos < 0 || pos >= view.byteLength) return [];
 
@@ -216,7 +292,7 @@ function sampleCurve(view, base, relOffset, curveType, segments = CURVE_SEGMENTS
     for (let i = 0; i < count; i++) {
       const subRel = view.getUint32(arrPos + i * 8, true);
       const subType = view.getUint32(arrPos + i * 8 + 4, true);
-      const subPts = sampleCurve(view, base, subRel, subType, Math.max(8, Math.floor(segments / 2)));
+      const subPts = sampleCurve(view, base, subRel, subType, Math.max(8, Math.floor(segments / 2)), diag);
       for (let j = 0; j < subPts.length; j++) {
         if (allPts.length > 0 && j === 0 && ptDistSq(allPts[allPts.length - 1], subPts[j]) < 1e-10) {
           continue;
@@ -227,6 +303,81 @@ function sampleCurve(view, base, relOffset, curveType, segments = CURVE_SEGMENTS
     return allPts;
   }
 
+  if (curveType === 27) {
+    // B-Spline / NURBS Curve:
+    // +0x00 polesRel, +0x04 weightsRel, +0x08 knotsRel, +0x18 numPoles, +0x1c numKnots
+    if (pos + 0x2c > view.byteLength) return [];
+    const polesRel = view.getUint32(pos + 0x00, true);
+    const weightsRel = view.getUint32(pos + 0x04, true);
+    const knotsRel = view.getUint32(pos + 0x08, true);
+    const numPoles = view.getUint32(pos + 0x18, true);
+    const numKnots = view.getUint32(pos + 0x1c, true);
+    if (numPoles < 2 || numPoles > 10000 || numKnots <= numPoles || numKnots > 20000) return [];
+
+    const order = numKnots - numPoles;
+    const degree = order - 1;
+    if (degree < 1 || degree > 10) return [];
+
+    // Offsets in curveType 27 are relative to base (fallback to pos if small)
+    const refBase = polesRel < 0x100 && pos + polesRel + numPoles * 24 <= view.byteLength ? pos : base;
+    const polesPos = refBase + polesRel;
+    const knotsPos = refBase + knotsRel;
+    if (polesPos + numPoles * 24 > view.byteLength || knotsPos + numKnots * 8 > view.byteLength) return [];
+
+    const poles = new Array(numPoles);
+    for (let i = 0; i < numPoles; i++) {
+      poles[i] = readVec3(view, polesPos + i * 24);
+    }
+    const knots = new Float64Array(numKnots);
+    for (let i = 0; i < numKnots; i++) {
+      knots[i] = view.getFloat64(knotsPos + i * 8, true);
+    }
+
+    let weights = null;
+    if (weightsRel !== 0) {
+      const wPos = refBase + weightsRel;
+      if (wPos + numPoles * 8 <= view.byteLength) {
+        weights = new Float64Array(numPoles);
+        for (let i = 0; i < numPoles; i++) weights[i] = view.getFloat64(wPos + i * 8, true);
+      }
+    }
+
+    if (degree === 1 && !weights) {
+      return poles;
+    }
+
+    const tMin = knots[degree];
+    const tMax = knots[numPoles];
+    if (!Number.isFinite(tMin) || !Number.isFinite(tMax) || tMax <= tMin) return poles;
+
+    const steps = Math.max(segments, Math.min(96, (numPoles - 1) * 4));
+    const pts = [];
+    for (let s = 0; s <= steps; s++) {
+      const t = tMin + ((tMax - tMin) * s) / steps;
+      const { span, basis } = evalBSplineBasis(knots, numPoles, degree, t);
+      let x = 0, y = 0, z = 0, wSum = 0;
+      for (let j = 0; j <= degree; j++) {
+        const idx = span - degree + j;
+        const b = basis[j];
+        const pt = poles[idx];
+        const bw = weights ? b * weights[idx] : b;
+        x += bw * pt[0];
+        y += bw * pt[1];
+        z += bw * pt[2];
+        wSum += bw;
+      }
+      if (weights && Math.abs(wSum) > 1e-12) {
+        pts.push([x / wSum, y / wSum, z / wSum]);
+      } else {
+        pts.push([x, y, z]);
+      }
+    }
+    return pts;
+  }
+
+  if (diag) {
+    recordUnhandled(diag.unhandledCurveTypes, curveType, view, pos, diag.currentObj);
+  }
   return [];
 }
 
@@ -423,7 +574,7 @@ function resampleCurve(pts, targetCount) {
   return out;
 }
 
-function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLines) {
+function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLines, diag = null) {
   if (dp < 0 || dp >= view.byteLength) return;
 
   if (pType === 14) {
@@ -444,7 +595,7 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
     for (let ci = 0; ci < numCurves; ci++) {
       const cRel = view.getUint32(lPos + ci * 8, true);
       const cType = view.getUint32(lPos + ci * 8 + 4, true);
-      const pts = sampleCurve(view, base, cRel, cType);
+      const pts = sampleCurve(view, base, cRel, cType, CURVE_SEGMENTS, diag);
       if (pts.length >= 2) segs.push(pts);
     }
     const loopPts = chainCurveSegments(segs);
@@ -463,7 +614,7 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
     const isCapped = (flags & 0x10000) !== 0;
     const cRel = view.getUint32(dp + 0x20, true);
     const cType = view.getUint32(dp + 0x24, true);
-    const pts = sampleCurve(view, base, cRel, cType);
+    const pts = sampleCurve(view, base, cRel, cType, CURVE_SEGMENTS, diag);
     if (pts.length < 2) return;
 
     const extLen = vecLen(extVec);
@@ -500,7 +651,7 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
     const isCapped = (flags & 0x10000) !== 0;
     const cRel = view.getUint32(dp + 0x40, true);
     const cType = view.getUint32(dp + 0x44, true);
-    const profile = sampleCurve(view, base, cRel, cType);
+    const profile = sampleCurve(view, base, cRel, cType, CURVE_SEGMENTS, diag);
     if (profile.length < 2 || !Number.isFinite(sweepAngle) || Math.abs(sweepAngle) < 1e-6) return;
 
     const steps = Math.max(6, Math.round((Math.abs(sweepAngle) / (Math.PI * 2)) * REV_SEGMENTS));
@@ -535,8 +686,8 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
     const p1 = base + r1;
     const p2 = base + r2;
     if (p1 + 8 > view.byteLength || p2 + 8 > view.byteLength) return;
-    const c1 = sampleCurve(view, base, view.getUint32(p1, true), view.getUint32(p1 + 4, true));
-    const c2 = sampleCurve(view, base, view.getUint32(p2, true), view.getUint32(p2 + 4, true));
+    const c1 = sampleCurve(view, base, view.getUint32(p1, true), view.getUint32(p1 + 4, true), CURVE_SEGMENTS, diag);
+    const c2 = sampleCurve(view, base, view.getUint32(p2, true), view.getUint32(p2 + 4, true), CURVE_SEGMENTS, diag);
     if (c1.length < 2 || c2.length < 2) return;
 
     const count = Math.max(c1.length, c2.length);
@@ -580,7 +731,7 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
       for (let ci = 0; ci < numCurves; ci++) {
         const cRel = view.getUint32(lPos + ci * 8, true);
         const cType = view.getUint32(lPos + ci * 8 + 4, true);
-        const cPts = sampleCurve(view, base, cRel, cType, 16);
+        const cPts = sampleCurve(view, base, cRel, cType, 16, diag);
         for (let k = 0; k < cPts.length; k++) {
           const rel = vecSub(cPts[k], baseCenter);
           const hProj = vecDot(rel, axis);
@@ -760,7 +911,7 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
   }
 
   if (pType === 4) {
-    const pts = sampleCurve(view, base, dp - base, 4);
+    const pts = sampleCurve(view, base, dp - base, 4, CURVE_SEGMENTS, diag);
     if (pts.length >= 3) {
       triangulatePlanarPolygon(pts, outPos, outNorm, mat);
     } else if (pts.length === 2) {
@@ -772,7 +923,7 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
   }
 
   if (pType === 15) {
-    const pts = sampleCurve(view, base, dp - base, 15);
+    const pts = sampleCurve(view, base, dp - base, 15, CURVE_SEGMENTS, diag);
     if (pts.length >= 3) {
       triangulatePlanarPolygon(pts, outPos, outNorm, mat);
     }
@@ -780,7 +931,140 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
   }
 
   if (pType === 16) {
-    const pts = sampleCurve(view, base, dp - base, 16);
+    const pts = sampleCurve(view, base, dp - base, 16, CURVE_SEGMENTS, diag);
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = transformPoint(pts[i], mat);
+      const b = transformPoint(pts[i + 1], mat);
+      outLines.push(a[0], a[1], a[2], b[0], b[1], b[2]);
+    }
+    return;
+  }
+
+  if (pType === 24) {
+    // B-Spline / NURBS Surface (used for curved/helical handrails, swept tubes, freeform surfaces):
+    // +0x00 polesRel, +0x04 weightsRel, +0x08 uKnotsRel, +0x0c vKnotsRel
+    // +0x18 numU, +0x1c numV, +0x20 numUKnots, +0x24 numVKnots
+    if (dp + 0x48 > view.byteLength) return;
+    const polesRel = view.getUint32(dp + 0x00, true);
+    const weightsRel = view.getUint32(dp + 0x04, true);
+    const uKnotsRel = view.getUint32(dp + 0x08, true);
+    const vKnotsRel = view.getUint32(dp + 0x0c, true);
+    const numU = view.getUint32(dp + 0x18, true);
+    const numV = view.getUint32(dp + 0x1c, true);
+    const numUKnots = view.getUint32(dp + 0x20, true);
+    const numVKnots = view.getUint32(dp + 0x24, true);
+
+    if (numU < 2 || numV < 2 || numU > 2000 || numV > 2000 || numU * numV > 100000) return;
+    const degU = numUKnots - numU - 1;
+    const degV = numVKnots - numV - 1;
+    if (degU < 1 || degV < 1 || degU > 10 || degV > 10) return;
+
+    const totalPoles = numU * numV;
+    const refBase = polesRel < 0x100 && dp + polesRel + totalPoles * 24 <= view.byteLength ? dp : base;
+    const polesPos = refBase + polesRel;
+    const uKnotsPos = refBase + uKnotsRel;
+    const vKnotsPos = refBase + vKnotsRel;
+    if (
+      polesPos + totalPoles * 24 > view.byteLength ||
+      uKnotsPos + numUKnots * 8 > view.byteLength ||
+      vKnotsPos + numVKnots * 8 > view.byteLength
+    ) {
+      return;
+    }
+
+    const poles = new Array(totalPoles);
+    for (let i = 0; i < totalPoles; i++) {
+      poles[i] = readVec3(view, polesPos + i * 24);
+    }
+
+    const uKnots = new Float64Array(numUKnots);
+    for (let i = 0; i < numUKnots; i++) uKnots[i] = view.getFloat64(uKnotsPos + i * 8, true);
+    const vKnots = new Float64Array(numVKnots);
+    for (let i = 0; i < numVKnots; i++) vKnots[i] = view.getFloat64(vKnotsPos + i * 8, true);
+
+    let weights = null;
+    if (weightsRel !== 0) {
+      const wPos = refBase + weightsRel;
+      if (wPos + totalPoles * 8 <= view.byteLength) {
+        weights = new Float64Array(totalPoles);
+        for (let i = 0; i < totalPoles; i++) weights[i] = view.getFloat64(wPos + i * 8, true);
+      }
+    }
+
+    // Fast path for bilinear control grid (degU === 1 && degV === 1 && non-rational)
+    if (degU === 1 && degV === 1 && !weights) {
+      const grid = [];
+      for (let iv = 0; iv < numV; iv++) {
+        const row = new Array(numU);
+        for (let iu = 0; iu < numU; iu++) {
+          row[iu] = transformPoint(poles[iv * numU + iu], mat);
+        }
+        grid.push(row);
+      }
+      for (let iv = 0; iv < numV - 1; iv++) {
+        for (let iu = 0; iu < numU - 1; iu++) {
+          pushQuad(grid[iv][iu], grid[iv][iu + 1], grid[iv + 1][iu + 1], grid[iv + 1][iu], outPos, outNorm);
+        }
+      }
+      return;
+    }
+
+    const uMin = uKnots[degU], uMax = uKnots[numU];
+    const vMin = vKnots[degV], vMax = vKnots[numV];
+    if (!Number.isFinite(uMin) || !Number.isFinite(uMax) || uMax <= uMin) return;
+    if (!Number.isFinite(vMin) || !Number.isFinite(vMax) || vMax <= vMin) return;
+
+    const uSteps = degU === 1 ? Math.min(64, numU - 1) : Math.max(8, Math.min(48, Math.round(CURVE_SEGMENTS * 1.25)));
+    const vSteps = degV === 1 ? Math.min(64, numV - 1) : Math.max(6, Math.min(32, Math.round(CURVE_SEGMENTS * 0.85)));
+
+    const uBasisList = [];
+    for (let iu = 0; iu <= uSteps; iu++) {
+      const u = uMin + ((uMax - uMin) * iu) / uSteps;
+      uBasisList.push(evalBSplineBasis(uKnots, numU, degU, u));
+    }
+    const vBasisList = [];
+    for (let iv = 0; iv <= vSteps; iv++) {
+      const v = vMin + ((vMax - vMin) * iv) / vSteps;
+      vBasisList.push(evalBSplineBasis(vKnots, numV, degV, v));
+    }
+
+    const grid = [];
+    for (let iv = 0; iv <= vSteps; iv++) {
+      const vb = vBasisList[iv];
+      const row = new Array(uSteps + 1);
+      for (let iu = 0; iu <= uSteps; iu++) {
+        const ub = uBasisList[iu];
+        let x = 0, y = 0, z = 0, wSum = 0;
+        for (let jv = 0; jv <= degV; jv++) {
+          const pv = vb.span - degV + jv;
+          const bv = vb.basis[jv];
+          for (let ju = 0; ju <= degU; ju++) {
+            const pu = ub.span - degU + ju;
+            const idx = pv * numU + pu;
+            const bw = weights ? bv * ub.basis[ju] * weights[idx] : bv * ub.basis[ju];
+            const pt = poles[idx];
+            x += bw * pt[0];
+            y += bw * pt[1];
+            z += bw * pt[2];
+            if (weights) wSum += bw;
+          }
+        }
+        const pt3 = weights && Math.abs(wSum) > 1e-12 ? [x / wSum, y / wSum, z / wSum] : [x, y, z];
+        row[iu] = transformPoint(pt3, mat);
+      }
+      grid.push(row);
+    }
+
+    for (let iv = 0; iv < vSteps; iv++) {
+      for (let iu = 0; iu < uSteps; iu++) {
+        pushQuad(grid[iv][iu], grid[iv][iu + 1], grid[iv + 1][iu + 1], grid[iv + 1][iu], outPos, outNorm);
+      }
+    }
+    return;
+  }
+
+  if (pType === 27) {
+    const pts = sampleCurve(view, base, dp - base, 27, CURVE_SEGMENTS, diag);
     for (let i = 0; i < pts.length - 1; i++) {
       const a = transformPoint(pts[i], mat);
       const b = transformPoint(pts[i + 1], mat);
@@ -790,16 +1074,23 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
   }
 
   if (pType === 3) {
-    const pts = sampleCurve(view, base, dp - base, 3);
+    const pts = sampleCurve(view, base, dp - base, 3, CURVE_SEGMENTS, diag);
     if (pts.length === 2) {
       const a = transformPoint(pts[0], mat);
       const b = transformPoint(pts[1], mat);
       outLines.push(a[0], a[1], a[2], b[0], b[1], b[2]);
     }
+    return;
+  }
+
+  if (pType === 40) return; // Point marker (intentionally non-mesh)
+
+  if (diag) {
+    recordUnhandled(diag.unhandledPrimTypes, pType, view, dp, diag.currentObj);
   }
 }
 
-function parse230Block(view, base, blkPos, objEnd, outPos, outNorm, outLines, primStats) {
+function parse230Block(view, base, blkPos, objEnd, outPos, outNorm, outLines, primStats, diag = null) {
   if (blkPos + 24 > objEnd) return;
   const firstGRel = view.getUint32(blkPos, true);
   let gPos = base + firstGRel;
@@ -819,12 +1110,88 @@ function parse230Block(view, base, blkPos, objEnd, outPos, outNorm, outLines, pr
       const pType = view.getUint32(pPos + 8, true);
       primStats[pType] = (primStats[pType] || 0) + 1;
 
-      tessellatePrimitive(view, base, base + dataRel, pType, mat, outPos, outNorm, outLines);
+      const beforeVerts = outPos.length + outLines.length;
+      tessellatePrimitive(view, base, base + dataRel, pType, mat, outPos, outNorm, outLines, diag);
+      if (diag && pType !== 40 && outPos.length + outLines.length === beforeVerts) {
+        diag.silentDropPrims[pType] = (diag.silentDropPrims[pType] || 0) + 1;
+      }
       pPos = nextPRel !== 0 ? base + nextPRel : 0;
     }
 
     gPos = nextGRel !== 0 ? base + nextGRel : 0;
   }
+}
+
+function createDiagnostics() {
+  return {
+    unhandledPrimTypes: {},
+    unhandledCurveTypes: {},
+    silentDropPrims: {},
+    emptyObjects: [],
+    bboxAnomalies: [],
+    currentObj: null,
+  };
+}
+
+function auditObjectGeometry(obj, diag) {
+  if (obj.triangleCount === 0 && obj.lineCount === 0) {
+    diag.emptyObjects.push({
+      id: obj.id,
+      uid: obj.uid,
+      discipline: obj.discipline,
+      geomType: obj.geomType,
+      primStats: obj.primStats,
+    });
+    return;
+  }
+  if (!obj.bbox.every(Number.isFinite)) return;
+  const pts = obj.positions.length > 0 ? obj.positions : obj.linePositions;
+  if (pts.length === 0) return;
+
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let i = 0; i < pts.length; i += 3) {
+    const x = pts[i], y = pts[i + 1], z = pts[i + 2];
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+  }
+  const b = obj.bbox;
+  const err = Math.max(
+    Math.abs(minX - b[0]), Math.abs(minY - b[1]), Math.abs(minZ - b[2]),
+    Math.abs(maxX - b[3]), Math.abs(maxY - b[4]), Math.abs(maxZ - b[5])
+  );
+  if (err > 0.15) {
+    diag.bboxAnomalies.push({
+      id: obj.id,
+      uid: obj.uid,
+      discipline: obj.discipline,
+      errM: Number(err.toFixed(3)),
+      headerBBox: b.map((v) => Number(v.toFixed(2))),
+      actualBBox: [minX, minY, minZ, maxX, maxY, maxZ].map((v) => Number(v.toFixed(2))),
+      primStats: obj.primStats,
+    });
+  }
+}
+
+function finalizeDiagnostics(diag) {
+  delete diag.currentObj;
+  const unhandledPrimCount = Object.values(diag.unhandledPrimTypes).reduce((s, x) => s + x.count, 0);
+  const unhandledCurveCount = Object.values(diag.unhandledCurveTypes).reduce((s, x) => s + x.count, 0);
+  const silentDropCount = Object.values(diag.silentDropPrims).reduce((s, x) => s + x.count, 0);
+  diag.summary = {
+    unhandledPrimCount,
+    unhandledCurveCount,
+    silentDropCount,
+    emptyObjectCount: diag.emptyObjects.length,
+    bboxAnomalyCount: diag.bboxAnomalies.length,
+    isClean:
+      unhandledPrimCount === 0 &&
+      unhandledCurveCount === 0 &&
+      diag.emptyObjects.length === 0 &&
+      diag.bboxAnomalies.length === 0,
+  };
+  return diag;
 }
 
 /**
@@ -900,6 +1267,7 @@ export function parseVueFile(buffer) {
   }
 
   const objects = [];
+  const diag = createDiagnostics();
   const globalBBox = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
   const primitiveTotals = {};
   let totalTriangles = 0;
@@ -930,22 +1298,23 @@ export function parseVueFile(buffer) {
     const outLines = [];
     const primStats = {};
     const base = p + 0x70;
+    diag.currentObj = { id: i, uid, discipline: discName };
 
     if (geomType === 230) {
-      parse230Block(view, base, p70, objEnd, outPos, outNorm, outLines, primStats);
+      parse230Block(view, base, p70, objEnd, outPos, outNorm, outLines, primStats, diag);
     } else if (geomType === 231) {
       if (p70 + 16 <= objEnd) {
         let blkRel = view.getUint32(p70, true);
         let guardB = 0;
         while (blkRel !== 0 && base + blkRel + 24 <= objEnd && guardB++ < 2000) {
           const blkPos = base + blkRel;
-          parse230Block(view, base, blkPos, objEnd, outPos, outNorm, outLines, primStats);
+          parse230Block(view, base, blkPos, objEnd, outPos, outNorm, outLines, primStats, diag);
           blkRel = view.getUint32(blkPos + 8, true);
         }
       }
     } else {
       primStats[geomType] = 1;
-      tessellatePrimitive(view, base, p70, geomType, null, outPos, outNorm, outLines);
+      tessellatePrimitive(view, base, p70, geomType, null, outPos, outNorm, outLines, diag);
     }
 
     for (const [k, v] of Object.entries(primStats)) {
@@ -966,7 +1335,7 @@ export function parseVueFile(buffer) {
       globalBBox[5] = Math.max(globalBBox[5], bbox[5]);
     }
 
-    objects.push({
+    const objRecord = {
       id: i,
       uid,
       discipline: discName,
@@ -980,7 +1349,9 @@ export function parseVueFile(buffer) {
       triangleCount: triCount,
       lineCount,
       primStats,
-    });
+    };
+    auditObjectGeometry(objRecord, diag);
+    objects.push(objRecord);
   }
 
   return {
@@ -1001,6 +1372,7 @@ export function parseVueFile(buffer) {
       totalLineSegments,
       primitiveTotals,
     },
+    diagnostics: finalizeDiagnostics(diag),
   };
 }
 
@@ -1083,6 +1455,7 @@ export async function parseVueFileAsync(buffer, onProgress = null) {
   }
 
   const objects = [];
+  const diag = createDiagnostics();
   const globalBBox = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
   const primitiveTotals = {};
   let totalTriangles = 0;
@@ -1115,22 +1488,23 @@ export async function parseVueFileAsync(buffer, onProgress = null) {
     const outLines = [];
     const primStats = {};
     const base = p + 0x70;
+    diag.currentObj = { id: i, uid, discipline: discName };
 
     if (geomType === 230) {
-      parse230Block(view, base, p70, objEnd, outPos, outNorm, outLines, primStats);
+      parse230Block(view, base, p70, objEnd, outPos, outNorm, outLines, primStats, diag);
     } else if (geomType === 231) {
       if (p70 + 16 <= objEnd) {
         let blkRel = view.getUint32(p70, true);
         let guardB = 0;
         while (blkRel !== 0 && base + blkRel + 24 <= objEnd && guardB++ < 2000) {
           const blkPos = base + blkRel;
-          parse230Block(view, base, blkPos, objEnd, outPos, outNorm, outLines, primStats);
+          parse230Block(view, base, blkPos, objEnd, outPos, outNorm, outLines, primStats, diag);
           blkRel = view.getUint32(blkPos + 8, true);
         }
       }
     } else {
       primStats[geomType] = 1;
-      tessellatePrimitive(view, base, p70, geomType, null, outPos, outNorm, outLines);
+      tessellatePrimitive(view, base, p70, geomType, null, outPos, outNorm, outLines, diag);
     }
 
     for (const [k, v] of Object.entries(primStats)) {
@@ -1151,7 +1525,7 @@ export async function parseVueFileAsync(buffer, onProgress = null) {
       globalBBox[5] = Math.max(globalBBox[5], bbox[5]);
     }
 
-    objects.push({
+    const objRecord = {
       id: i,
       uid,
       discipline: discName,
@@ -1165,7 +1539,9 @@ export async function parseVueFileAsync(buffer, onProgress = null) {
       triangleCount: triCount,
       lineCount,
       primStats,
-    });
+    };
+    auditObjectGeometry(objRecord, diag);
+    objects.push(objRecord);
 
     if (i === total - 1 || (i % 32 === 0 && performance.now() - lastYield > 16)) {
       if (onProgress) {
@@ -1194,5 +1570,6 @@ export async function parseVueFileAsync(buffer, onProgress = null) {
       totalLineSegments,
       primitiveTotals,
     },
+    diagnostics: finalizeDiagnostics(diag),
   };
 }
