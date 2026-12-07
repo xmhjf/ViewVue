@@ -1,16 +1,17 @@
 /**
  * IndexedDB Local Cache for Parsed SmartPlant .vue Models.
  *
- * Keyed by `${file.name}::${file.size}::${file.lastModified}::${CACHE_VERSION}`.
- * Stores parsed objects (with Float32Array geometry buffers) so re-opening
- * large plant models skips binary parsing and loads almost instantaneously.
+ * Keyed by `${CACHE_SCHEMA_VERSION}::${file.name}::${file.size}::${file.lastModified}`.
+ * Stores packed-batch parsed geometry so re-opening small/medium models skips binary parsing.
+ * Automatically skips files > 64 MB to prevent browser structured-clone OOM spikes.
  */
 
 const DB_NAME = 'ViewVueModelCache';
 const DB_VERSION = 1;
 const STORE_NAME = 'models';
-const CACHE_SCHEMA_VERSION = 'v4'; // bump whenever vueParser output changes
+const CACHE_SCHEMA_VERSION = 'v5'; // packed batches + Int8 normals
 const MAX_CACHED_MODELS = 4;
+export const MAX_CACHE_FILE_BYTES = 64 * 1024 * 1024; // 64 MB
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -36,6 +37,7 @@ export function makeCacheKey(file) {
 }
 
 export async function getCachedModel(file) {
+  if (!file || file.size > MAX_CACHE_FILE_BYTES) return null;
   try {
     const db = await openDb();
     const key = makeCacheKey(file);
@@ -51,6 +53,7 @@ export async function getCachedModel(file) {
 }
 
 export async function setCachedModel(file, vueData) {
+  if (!file || file.size > MAX_CACHE_FILE_BYTES) return;
   try {
     const db = await openDb();
     const key = makeCacheKey(file);

@@ -6,7 +6,7 @@ import { MeasureManager } from './tools/measureManager.js';
 import { runClashDetection, exportClashesToCsv } from './tools/clashDetector.js';
 import { ViewpointManager } from './tools/viewpointManager.js';
 import { ViewCube } from './viewer/viewCube.js';
-import { getCachedModel, setCachedModel } from './utils/modelCache.js';
+import { getCachedModel, setCachedModel, MAX_CACHE_FILE_BYTES } from './utils/modelCache.js';
 
 const state = {
   vueData: null,
@@ -143,10 +143,19 @@ viewCube.update();
 let parseWorkerInstance = null;
 let parseWorkerJobId = 1;
 
-function parseVueInWorker(buffer, onProgress) {
+function parseVueInWorker(file, onProgress, onStage) {
   return new Promise((resolve, reject) => {
+    const fallbackMain = async () => {
+      try {
+        const buf = await file.arrayBuffer();
+        const data = await parseVueFileAsync(buf, onProgress, { packedBatches: true });
+        resolve(data);
+      } catch (err) {
+        reject(err);
+      }
+    };
     if (typeof Worker === 'undefined') {
-      parseVueFileAsync(buffer, onProgress).then(resolve, reject);
+      fallbackMain();
       return;
     }
     try {
@@ -156,7 +165,9 @@ function parseVueInWorker(buffer, onProgress) {
       const id = parseWorkerJobId++;
       const handleMsg = (e) => {
         if (!e.data || e.data.id !== id) return;
-        if (e.data.type === 'progress') {
+        if (e.data.type === 'stage') {
+          if (onStage) onStage(e.data);
+        } else if (e.data.type === 'progress') {
           if (onProgress) onProgress(e.data.progress);
         } else if (e.data.type === 'done') {
           cleanup();
@@ -169,8 +180,7 @@ function parseVueInWorker(buffer, onProgress) {
       const handleErr = () => {
         cleanup();
         parseWorkerInstance = null;
-        // Fallback cleanly to main thread if worker module fails
-        parseVueFileAsync(buffer, onProgress).then(resolve, reject);
+        fallbackMain();
       };
       const cleanup = () => {
         if (parseWorkerInstance) {
@@ -180,9 +190,10 @@ function parseVueInWorker(buffer, onProgress) {
       };
       parseWorkerInstance.addEventListener('message', handleMsg);
       parseWorkerInstance.addEventListener('error', handleErr);
-      parseWorkerInstance.postMessage({ id, buffer }, [buffer]);
+      // Pass lightweight File handle so the main thread never holds a 200-600MB raw ArrayBuffer
+      parseWorkerInstance.postMessage({ id, file });
     } catch {
-      parseVueFileAsync(buffer, onProgress).then(resolve, reject);
+      fallbackMain();
     }
   });
 }
@@ -289,29 +300,40 @@ async function handleFiles(fileList) {
       const buildBase = parseBase + parseSpan;
       const buildSpan = 100 - buildBase;
 
-      showLoading(`检查本地缓存 ${vueFile.name}`, readBase, `正在检索 IndexedDB 缓存...`);
-      const cached = await getCachedModel(vueFile);
+      const canCache = vueFile.size <= MAX_CACHE_FILE_BYTES;
+      let cached = null;
+      if (canCache) {
+        showLoading(`检查本地缓存 ${vueFile.name}`, readBase, `正在检索 IndexedDB 缓存...`);
+        cached = await getCachedModel(vueFile);
+      }
       let fromCache = false;
-      if (cached && cached.objects && cached.diagnostics) {
+      if (cached && cached.objects && cached.diagnostics && cached.packedMeshBatches) {
         fromCache = true;
         state.vueData = cached;
         updateLoading(`命中本地缓存，极速加载中`, buildBase, `跳过解析，直接构建 ${cached.stats.objectCount} 个对象...`);
       } else {
-        showLoading(`读取模型文件 ${vueFile.name}`, readBase, `0.00 MB / ${formatMB(vueFile.size)}`);
-        const buffer = await readFileWithProgress(vueFile, 'arrayBuffer', (loaded, total, pct) => {
-          updateLoading(`读取模型文件 ${vueFile.name}`, readBase + (pct / 100) * readSpan, `${formatMB(loaded)} / ${formatMB(total)}`);
-        });
-
-        updateLoading(`后台 Worker 解析 .vue 几何`, parseBase, `正在独立线程解析文件头与专业分组...`);
-        state.vueData = await parseVueInWorker(buffer, ({ current, total, percent, triangles }) => {
-          updateLoading(
-            `后台 Worker 解析 .vue 几何`,
-            parseBase + (percent / 100) * parseSpan,
-            `对象 ${current} / ${total} · 已生成 ${triangles.toLocaleString()} 三角面`
-          );
-        });
-        // Persist parsed geometry into IndexedDB asynchronously
-        setCachedModel(vueFile, state.vueData);
+        showLoading(
+          `后台线程加载 ${vueFile.name}`,
+          readBase + 2,
+          `零主线程拷贝读取 ${formatMB(vueFile.size)}（压缩合批模式）...`
+        );
+        state.vueData = await parseVueInWorker(
+          vueFile,
+          ({ current, total, percent, triangles }) => {
+            updateLoading(
+              `后台 Worker 压缩合批解析`,
+              parseBase + (percent / 100) * parseSpan,
+              `对象 ${current.toLocaleString()} / ${total.toLocaleString()} · 已生成 ${triangles.toLocaleString()} 三角面`
+            );
+          },
+          ({ detail }) => {
+            updateLoading(`后台线程读取 ${vueFile.name}`, readBase + readSpan * 0.5, detail);
+          }
+        );
+        // Only persist models <= 64 MB to IndexedDB to avoid structured-clone OOM spikes on huge plants
+        if (canCache) {
+          await setCachedModel(vueFile, state.vueData);
+        }
       }
 
       state.vueByUid.clear();
