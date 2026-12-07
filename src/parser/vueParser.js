@@ -582,10 +582,11 @@ function tessellatePrimitive(view, base, dp, pType, mat, outPos, outNorm, outLin
   }
 
   if (pType === 30) {
+    // Torus: +0x00 center(3d), +0x18 axis/normal(3d), +0x30 in-plane refDir(3d), +0x48 majorR(1d), +0x50 minorR(1d)
     if (dp + 0x58 > view.byteLength) return;
     const center = readVec3(view, dp);
-    const uDir = vecNorm(readVec3(view, dp + 24));
-    const normal = vecNorm(readVec3(view, dp + 48));
+    const normal = vecNorm(readVec3(view, dp + 24));
+    const uDir = vecNorm(readVec3(view, dp + 48));
     const vDir = vecNorm(vecCross(normal, uDir));
     const majorR = view.getFloat64(dp + 72, true);
     const minorR = view.getFloat64(dp + 80, true);
